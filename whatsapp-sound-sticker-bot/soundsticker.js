@@ -177,6 +177,22 @@ export function addExif(webp, meta) {
   return Buffer.concat([head, body]);
 }
 
+/**
+ * Put the label WhatsApp shows under the sticker ("name • publisher") into the WebP,
+ * along with the sound hash that links it to its audio. Done at send time, so a new
+ * name applies to old stickers too.
+ */
+export function labelSticker(webp, ogg, { name, publisher }) {
+  const id = createHash('sha256').update(`${name}|${publisher}`).digest('hex');
+  return addExif(webp, {
+    'sticker-pack-id': `${id.slice(0, 8)}-${id.slice(8, 12)}-${id.slice(12, 16)}-${id.slice(16, 20)}-${id.slice(20, 32)}`,
+    'sticker-pack-name': name,
+    'sticker-pack-publisher': publisher,
+    emojis: ['🔊'],
+    'sound-sha256': createHash('sha256').update(ogg).digest('base64'),
+  });
+}
+
 export function readExif(webp) {
   const c = webpChunks(webp).find((x) => x.id === 'EXIF');
   if (!c) return null;

@@ -4,6 +4,7 @@
 import makeWASocket, {
   Browsers,
   DisconnectReason,
+  decryptPollVote,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
   generateWAMessageFromContent,
@@ -18,15 +19,17 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import QRCode from 'qrcode';
-import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DB, MISC_ID, plain } from './db.js';
 import { ALL_PACKS, B, T, fill } from './texts.js';
-import { buildSoundSticker, checkFfmpeg, probe, sendSoundSticker } from './soundsticker.js';
+import { buildSoundSticker, checkFfmpeg, labelSticker, probe, sendSoundSticker } from './soundsticker.js';
 
 // ======================= الإعدادات =======================
 const BOT_NAME = process.env.BOT_NAME || 'ستيكر صوت';
+// الاسم اللي بيظهر تحت الستيكر في واتساب: «الاسم • اسم الباكج»
+const stickerName = () => db.setting('stickerName', process.env.STICKER_NAME || BOT_NAME);
 const MAX_SECONDS = Math.min(10, Math.max(1, Number(process.env.MAX_SECONDS) || 6));
 const MAX_MB = Number(process.env.MAX_MB) || 64;
 const ADMINS = (process.env.ADMIN_NUMBERS || '').split(',').map((s) => s.replace(/\D/g, '')).filter(Boolean);
@@ -44,12 +47,19 @@ mkdirSync(TMP, { recursive: true });
 const logger = pino({ level: process.env.LOG_LEVEL || 'error' });
 let sock;
 
-// الأزرار: bot = أزرار (الطريقة الأولى)، biz = أزرار (الطريقة التانية)، off = أرقام
-const BUTTON_MODES = ['bot', 'biz', 'off'];
-const buttonsMode = () => {
-  const m = db.setting('buttons', (process.env.BUTTONS || 'bot').toLowerCase());
-  return BUTTON_MODES.includes(m) ? m : 'bot';
+// شكل الاختيارات:
+//   poll    = تصويت: تدوس على الاختيار والبوت يكمّل (بيظهر على كل الموبايلات)
+//   buttons = أزرار (مش رسمية، ممكن ما تظهرش على بعض الموبايلات)
+//   list    = قائمة (مش رسمية برضه)
+//   off     = أرقام
+const MODES = ['poll', 'buttons', 'list', 'off'];
+const MODE_ALIASES = { on: 'buttons', bot: 'buttons', biz: 'buttons', 1: 'buttons', 2: 'list', 3: 'poll', 0: 'off' };
+const MODE_NAMES = { poll: 'تصويت', buttons: 'أزرار', list: 'قائمة', off: 'أرقام' };
+const toMode = (m) => {
+  const v = String(m || '').toLowerCase();
+  return MODES.includes(v) ? v : MODE_ALIASES[v];
 };
+const buttonsMode = () => toMode(db.setting('buttons')) || toMode(process.env.BUTTONS) || 'poll';
 
 // ======================= أدوات =======================
 const menus = new Map(); // jid -> { options: [{id, title}], step }
@@ -78,12 +88,29 @@ function toAsciiDigits(s) {
   return s.replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/[۰-۹]/g, (d) => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d));
 }
 
-function identify(msg) {
+const pnCache = new Map(); // lid -> phone number
+async function phoneForLid(lidJid) {
+  const lid = jidNormalizedUser(lidJid);
+  if (pnCache.has(lid)) return pnCache.get(lid);
+  let pn = null;
+  try {
+    const found = await Promise.race([
+      sock.signalRepository?.lidMapping?.getPNForLID(lid),
+      sleep(3000).then(() => null),
+    ]);
+    pn = found ? jidNormalizedUser(found).split('@')[0] : null;
+  } catch { /* مش لازم */ }
+  pnCache.set(lid, pn);
+  return pn;
+}
+
+async function identify(msg) {
   const jid = msg.key.remoteJid;
   const alt = msg.key.remoteJidAlt;
   const digits = (j) => (j ? jidNormalizedUser(j).split('@')[0] : null);
-  const number = digits([jid, alt].find((j) => isPnUser(j)));
-  const lid = digits([jid, alt].find((j) => isLidUser(j)));
+  const lidJid = [jid, alt].find((j) => isLidUser(j));
+  const number = digits([jid, alt].find((j) => isPnUser(j))) || (lidJid ? await phoneForLid(lidJid) : null);
+  const lid = digits(lidJid);
   return {
     jid,
     number,
@@ -117,7 +144,7 @@ function dropPending(jid) {
 }
 
 // ======================= القوائم والأزرار =======================
-// العقدة اللي واتساب محتاجها علشان يعرض الأزرار
+// العقد اللي واتساب محتاجها علشان يعرض الأزرار والقوائم
 const BIZ_NODE = {
   tag: 'biz',
   attrs: {},
@@ -128,42 +155,86 @@ const BIZ_NODE = {
   }],
 };
 const BOT_NODE = { tag: 'bot', attrs: { biz_bot: '1' } };
+const LIST_NODE = { tag: 'biz', attrs: {}, content: [{ tag: 'list', attrs: { type: 'product_list', v: '2' } }] };
+
+// التصويتات اللي البوت بعتها، علشان يفهم الناس اختارت إيه (بتتحفظ في data/polls.json)
+const POLLS_FILE = join(DATA_DIR, 'polls.json');
+const polls = existsSync(POLLS_FILE) ? JSON.parse(readFileSync(POLLS_FILE, 'utf8')) : {};
+function savePoll(id, secret, options) {
+  polls[id] = { s: Buffer.from(secret).toString('base64'), o: options, t: Date.now() };
+  const ids = Object.keys(polls);
+  if (ids.length > 500) {
+    ids.sort((a, b) => polls[a].t - polls[b].t).slice(0, ids.length - 500).forEach((k) => delete polls[k]);
+  }
+  writeFileSync(`${POLLS_FILE}.tmp`, JSON.stringify(polls));
+  renameSync(`${POLLS_FILE}.tmp`, POLLS_FILE);
+}
+
+const optionLabel = (o) => (o.desc ? `${o.title} · ${o.desc}` : o.title).slice(0, 100);
+const noMarkdown = (t) => t.replace(/[*_~]/g, '');
+
+async function sendText(who, body, options) {
+  const lines = options.map((o, i) => `*${i + 1}.* ${o.title}${o.desc ? ` (${o.desc})` : ''}`);
+  await say(who.jid, `${body ? `${body}\n\n` : ''}${lines.join('\n')}\n\n🔢 ابعت رقم الاختيار`);
+}
+
+async function sendPoll(who, body, options) {
+  // السؤال القصير بيبقى هو التصويت نفسه، والطويل بيتبعت رسالة لوحده الأول
+  let name = noMarkdown(body);
+  if (name.length > 200 || name.split('\n').length > 3) {
+    await say(who.jid, body);
+    name = B.pollQuestion;
+  }
+  let values = options.map(optionLabel);
+  if (values.length === 1) values.push(B.pollFiller); // التصويت لازم يبقى فيه اختيارين على الأقل
+  const m = await sock.sendMessage(who.jid, { poll: { name, values, selectableCount: 1 } });
+  keep(m);
+  const secret = m?.message?.messageContextInfo?.messageSecret;
+  if (secret) savePoll(m.key.id, secret, options.map((o) => [o.id, optionLabel(o)]));
+}
+
+async function sendList(who, body, options) {
+  const content = {
+    listMessage: {
+      description: body,
+      buttonText: B.openList,
+      listType: 1, // SINGLE_SELECT
+      sections: [{ title: '', rows: options.map((o) => ({ title: o.title, description: o.desc || '', rowId: o.id })) }],
+    },
+  };
+  const m = generateWAMessageFromContent(who.jid, content, { userJid: sock.user?.id });
+  await sock.relayMessage(who.jid, m.message, { messageId: m.key.id, additionalNodes: [LIST_NODE] });
+  keep(m);
+}
+
+async function sendButtons(who, body, options) {
+  const buttons = options.map((o) => ({
+    name: 'quick_reply',
+    buttonParamsJson: JSON.stringify({ display_text: o.title, id: o.id }),
+  }));
+  const content = {
+    viewOnceMessage: {
+      message: {
+        messageContextInfo: { deviceListMetadata: {}, deviceListMetadataVersion: 2 },
+        interactiveMessage: { body: { text: body }, nativeFlowMessage: { messageVersion: 1, buttons } },
+      },
+    },
+  };
+  const m = generateWAMessageFromContent(who.jid, content, { userJid: sock.user?.id });
+  await sock.relayMessage(who.jid, m.message, { messageId: m.key.id, additionalNodes: [BIZ_NODE, BOT_NODE] });
+  keep(m);
+}
 
 /**
- * يبعت رسالة ومعاها اختيارات:
- * 3 اختيارات أو أقل = أزرار، أكتر من كده = قائمة، ولو الأزرار مقفولة = أرقام.
+ * يبعت رسالة ومعاها اختيارات بالشكل اللي الأدمن مختاره (تصويت، أزرار، قائمة، أرقام).
  * options: [{ id, title, desc? }]
  */
-async function menu(who, body, options, { step } = {}) {
+async function menu(who, body, options, { step, mode = buttonsMode() } = {}) {
   menus.set(who.jid, { options, step });
-  const mode = buttonsMode();
-  if (mode === 'off') {
-    const lines = options.map((o, i) => `*${i + 1}.* ${o.title}${o.desc ? ` (${o.desc})` : ''}`);
-    return say(who.jid, `${body}\n\n${lines.join('\n')}\n\n🔢 ابعت رقم الاختيار`);
-  }
-  const buttons = options.length <= 3
-    ? options.map((o) => ({
-        name: 'quick_reply',
-        buttonParamsJson: JSON.stringify({ display_text: o.title, id: o.id }),
-      }))
-    : [{
-        name: 'single_select',
-        buttonParamsJson: JSON.stringify({
-          title: B.openList,
-          button_text: B.openList,
-          sections: [{
-            title: B.openList,
-            rows: options.map((o) => ({ id: o.id, title: o.title, description: o.desc || '' })),
-          }],
-        }),
-      }];
-  const content = { interactiveMessage: { body: { text: body }, nativeFlowMessage: { messageVersion: 1, buttons } } };
-  const m = generateWAMessageFromContent(who.jid, content, { userJid: sock.user?.id });
-  await sock.relayMessage(who.jid, m.message, {
-    messageId: m.key.id,
-    additionalNodes: mode === 'biz' ? [BIZ_NODE] : [BIZ_NODE, BOT_NODE],
-  });
-  keep(m);
+  if (mode === 'poll') return sendPoll(who, body, options);
+  if (mode === 'list') return sendList(who, body, options);
+  if (mode === 'buttons') return options.length <= 3 ? sendButtons(who, body, options) : sendList(who, body, options);
+  return sendText(who, body, options);
 }
 
 // قائمة طويلة مقسومة صفحات: items + السابق/التالي + extra
@@ -198,6 +269,36 @@ function tappedChoice(content) {
   return null;
 }
 
+// لما حد يصوّت: نفك التشفير ونعرف اختار إيه
+async function votedChoice(msg, update) {
+  const pollId = update.pollCreationMessageKey?.id;
+  const poll = polls[pollId];
+  if (!poll || !update.vote?.encPayload) return { known: false };
+  const norm = (j) => (j ? jidNormalizedUser(j) : null);
+  const creators = [...new Set([norm(sock.user?.id), norm(sock.user?.lid)].filter(Boolean))];
+  const voters = [...new Set(
+    [msg.key.participant, msg.key.participantAlt, msg.key.remoteJid, msg.key.remoteJidAlt].map(norm).filter(Boolean),
+  )];
+  for (const pollCreatorJid of creators) {
+    for (const voterJid of voters) {
+      try {
+        const vote = decryptPollVote(update.vote, {
+          pollCreatorJid,
+          pollMsgId: pollId,
+          pollEncKey: Buffer.from(poll.s, 'base64'),
+          voterJid,
+        });
+        const picked = (vote.selectedOptions || []).map((h) => Buffer.from(h).toString('hex'));
+        if (!picked.length) return { known: true, id: null }; // شال صوته
+        const hit = poll.o.find(([, label]) => picked.includes(createHash('sha256').update(label).digest('hex')));
+        return { known: true, id: hit?.[0] ?? null };
+      } catch { /* جرّب اللي بعده */ }
+    }
+  }
+  console.log('⚠️ تصويت مش قادر أفك تشفيره', { pollId, creators, voters });
+  return { known: false };
+}
+
 // ======================= الشاشات =======================
 async function showWelcome(who) {
   await menu(who, fill(T.welcome, { name: who.name, bot: BOT_NAME }), [
@@ -207,7 +308,10 @@ async function showWelcome(who) {
 }
 
 async function showCreate(who) {
-  await menu(who, fill(T.create, { max: MAX_SECONDS }), [{ id: 'home', title: B.home }], { step: 'create' });
+  await menu(who, fill(T.create, { max: MAX_SECONDS }), [
+    { id: 'gal', title: B.gallery },
+    { id: 'home', title: B.home },
+  ], { step: 'create' });
 }
 
 async function showChoosePack(who, page = 0) {
@@ -237,7 +341,11 @@ async function showPack(who, pid, offset = 0) {
   const packName = pid === 'all' ? ALL_PACKS : db.packName(pid);
   if (offset === 0) await say(who.jid, fill(T.packHeader, { pack: packName, count: all.length }));
   for (const s of page) {
-    await deliver(who.jid, s);
+    try {
+      await deliver(who.jid, s);
+    } catch (e) {
+      console.error(`❌ ستيكر ${s.id} ما اتبعتش:`, e.message);
+    }
     await sleep(700);
   }
   const lines = page.map((s) => {
@@ -253,9 +361,14 @@ async function showPack(who, pid, offset = 0) {
 
 // يبعت ستيكر محفوظ
 async function deliver(jid, s) {
+  const ogg = readFileSync(db.file(s.id, 'ogg'));
+  const webp = labelSticker(readFileSync(db.file(s.id, 'webp')), ogg, {
+    name: stickerName(),
+    publisher: db.packName(s.pack),
+  });
   keep(await sendSoundSticker(sock, jid, {
-    webp: readFileSync(db.file(s.id, 'webp')),
-    ogg: readFileSync(db.file(s.id, 'ogg')),
+    webp,
+    ogg,
     seconds: s.seconds,
     waveform: s.waveform,
   }));
@@ -273,18 +386,19 @@ async function publish(who, pid) {
   await say(who.jid, T.working);
   const id = db.nextStickerId();
   const outBase = join(db.files, String(id));
+  let sticker;
   try {
     const built = await enqueue(() =>
       buildSoundSticker(pending.path, {
         start: pending.start,
         duration: pending.duration,
         outBase,
-        packName: BOT_NAME,
+        packName: stickerName(),
         publisher: db.packName(pid),
       }),
     );
     // يتنشر في المعرض الأول، وبعدها بس يوصل لصاحبه
-    const sticker = db.addSticker({
+    sticker = db.addSticker({
       id,
       pack: pid,
       title: pending.title,
@@ -296,22 +410,27 @@ async function publish(who, pid) {
       waveform: built.waveform,
     });
     console.log(`✅ ستيكر ${id} اتنشر في ${db.packName(pid)} من ${who.name}`);
-    await deliver(who.jid, sticker);
-    await menu(who, fill(T.published, { pack: db.packName(pid), id }), [
-      { id: 'gal', title: B.galleryShort },
-      { id: 'new', title: B.newSticker },
-      { id: `del:${id}`, title: B.delete },
-    ]);
   } catch (e) {
     rmSync(`${outBase}.webp`, { force: true });
     rmSync(`${outBase}.ogg`, { force: true });
     if (e.code === 'NO_AUDIO') return say(who.jid, T.noAudio);
     if (e.code === 'NO_VIDEO') return say(who.jid, T.noVideo);
     console.error('❌ build failed:', e.message);
-    await say(who.jid, T.failed);
+    return say(who.jid, T.failed);
   } finally {
     rmSync(pending.path, { force: true });
   }
+  try {
+    await deliver(who.jid, sticker);
+  } catch (e) {
+    console.error('❌ send failed:', e.message);
+    await say(who.jid, T.sendFailed);
+  }
+  await menu(who, fill(T.published, { pack: db.packName(pid), id }), [
+    { id: 'gal', title: B.galleryShort },
+    { id: 'new', title: B.newSticker },
+    { id: `del:${id}`, title: B.delete },
+  ]);
 }
 
 async function deleteSticker(who, id) {
@@ -336,8 +455,27 @@ async function act(who, id) {
       await say(who.jid, T.cancelled);
       return showWelcome(who);
     case 'del': return deleteSticker(who, Number(x));
+    case 'test': return say(who.jid, fill(T.testOk, { mode: MODE_NAMES[x] || x, cmd: `/buttons ${x}` }));
+    case 'skip': return;
     default: return showWelcome(who);
   }
+}
+
+// يبعت نفس الاختيار بكل الأشكال، علشان تشوف أنهي واحد بيظهر على موبايلك
+async function testModes(who) {
+  await say(who.jid, T.testIntro);
+  for (const mode of ['buttons', 'list', 'poll']) {
+    await say(who.jid, fill(T.testLabel, { mode: MODE_NAMES[mode] }));
+    const options = [{ id: `test:${mode}`, title: fill(B.testOption, { mode: MODE_NAMES[mode] }) }];
+    if (mode === 'poll') options.push({ id: 'skip', title: B.pollFiller });
+    try {
+      await menu(who, fill(T.testBody, { mode: MODE_NAMES[mode] }), options, { mode });
+    } catch (e) {
+      await say(who.jid, `❌ ${e.message}`);
+    }
+    await sleep(800);
+  }
+  menus.delete(who.jid);
 }
 
 // ======================= الأدمن =======================
@@ -369,20 +507,33 @@ async function adminCommand(who, text) {
       const list = db.menuPacks().map((p) => `• ${p.name} (${db.count(p.id)})`).join('\n');
       return say(who.jid, `📦 *الباكجات:*\n${list}\n\nكل الستيكرات: ${db.count()}`);
     }
+    case '/stickername': {
+      if (!arg) {
+        return say(
+          who.jid,
+          `🏷 اللي بيظهر تحت الستيكر دلوقتي: *${stickerName()}* • اسم الباكج\n\n` +
+            'علشان تغيّره ابعت: /stickername الاسم الجديد',
+        );
+      }
+      db.setSetting('stickerName', arg.slice(0, 100));
+      return say(who.jid, `✅ من دلوقتي الستيكرات هيظهر تحتها: *${stickerName()}* • اسم الباكج`);
+    }
     case '/buttons': {
-      const wanted = { on: 'bot', bot: 'bot', 1: 'bot', biz: 'biz', 2: 'biz', off: 'off', 0: 'off' }[arg.toLowerCase()];
-      const names = { bot: 'أزرار (الطريقة الأولى)', biz: 'أزرار (الطريقة التانية)', off: 'أرقام' };
+      if (arg.toLowerCase() === 'test') return testModes(who);
+      const wanted = toMode(arg);
       if (!wanted) {
         return say(
           who.jid,
-          `🔘 دلوقتي: *${names[buttonsMode()]}*\n\n` +
-            '/buttons on ← أزرار (الطريقة الأولى)\n' +
-            '/buttons biz ← أزرار (الطريقة التانية)\n' +
-            '/buttons off ← أرقام بدل الأزرار',
+          `🔘 الاختيارات دلوقتي: *${MODE_NAMES[buttonsMode()]}*\n\n` +
+            '/buttons test ← يجرّب كل الأشكال على موبايلك\n' +
+            '/buttons poll ← تصويت (بيظهر على كل الموبايلات)\n' +
+            '/buttons on ← أزرار\n' +
+            '/buttons list ← قائمة\n' +
+            '/buttons off ← أرقام',
         );
       }
       db.setSetting('buttons', wanted);
-      await say(who.jid, `✅ بقت: *${names[wanted]}*`);
+      await say(who.jid, `✅ الاختيارات بقت: *${MODE_NAMES[wanted]}*`);
       return showWelcome(who);
     }
     default:
@@ -390,7 +541,8 @@ async function adminCommand(who, text) {
         who.jid,
         '🛠 *أوامر الأدمن:*\n' +
           '/addpack اسم، اسم تاني\n/delpack اسم\n/renamepack القديم = الجديد\n/packs\n' +
-          '/buttons on أو off ← الأزرار\n' +
+          '/buttons ← شكل الاختيارات (تصويت، أزرار، قائمة، أرقام)\n' +
+          '/stickername الاسم ← اللي بيظهر تحت الستيكر\n' +
           'امسح رقم ← تمسح أي ستيكر',
       );
   }
@@ -453,14 +605,22 @@ async function onMessage(msg) {
   const jid = msg.key.remoteJid;
   if (!jid || isJidGroup(jid) || isJidBroadcast(jid) || isJidNewsletter(jid)) return;
 
-  const who = identify(msg);
   const content = normalizeMessageContent(msg.message) || {};
+  // رسايل النظام وريأكتات وكده: مالهاش رد
+  const IGNORED = ['messageContextInfo', 'senderKeyDistributionMessage', 'protocolMessage', 'reactionMessage', 'keepInChatMessage', 'pinInChatMessage'];
+  if (!Object.keys(content).some((k) => !IGNORED.includes(k))) return;
+  const who = await identify(msg);
   const doc = content.documentMessage;
   const video =
     content.videoMessage || content.ptvMessage || (doc?.mimetype?.startsWith('video/') ? doc : null);
-  const choice = tappedChoice(content);
+  let choice = tappedChoice(content);
+  if (content.pollUpdateMessage) {
+    const v = await votedChoice(msg, content.pollUpdateMessage);
+    if (v.known && !v.id) return; // شال صوته أو اختار حاجة مش موجودة
+    choice = v.known ? { id: v.id } : { id: null, unknownVote: true };
+  }
   const text = content.conversation || content.extendedTextMessage?.text || choice?.title || '';
-  const what = video ? '[فيديو]' : choice?.id ? `[زرار ${choice.id}]` : text || '[رسالة]';
+  const what = video ? '[فيديو]' : choice?.id ? `[اختار ${choice.id}]` : choice?.unknownVote ? '[تصويت]' : text || '[رسالة]';
   console.log(`📩 ${who.name} (${who.number ? '+' + who.number : 'lid ' + who.lid}): ${what}`);
 
   if (busy.has(jid)) return say(jid, T.busy);
@@ -468,6 +628,13 @@ async function onMessage(msg) {
   try {
     if (video) await onVideo(who, { msg, caption: video.caption, fileLength: video.fileLength });
     else if (choice?.id) await act(who, choice.id);
+    else if (choice?.unknownVote) {
+      // مش عارفين اختار إيه: نبعتله نفس الاختيارات بالأرقام
+      await say(jid, T.voteFailed);
+      const current = menus.get(jid);
+      if (current?.options?.length) await sendText(who, '', current.options);
+      else await showWelcome(who);
+    }
     else if (text) await onText(who, text);
     else await showWelcome(who);
   } catch (e) {
