@@ -1,0 +1,17 @@
+{
+  "name": "whatsapp-sound-sticker-bot",
+  "version": "1.0.0",
+  "private": true,
+  "description": "WhatsApp bot that turns videos into sound stickers and keeps a gallery of sticker packs",
+  "type": "module",
+  "main": "bot.js",
+  "engines": { "node": ">=22.9.0" },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env bot.js"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "7.0.1",
+    "pino": "^9.7.0",
+    "qrcode": "^1.5.4"
+  }
+}
