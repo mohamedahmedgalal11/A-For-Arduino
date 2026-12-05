@@ -6,6 +6,7 @@ import makeWASocket, {
   DisconnectReason,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
+  generateWAMessageFromContent,
   isJidBroadcast,
   isJidGroup,
   isJidNewsletter,
@@ -20,8 +21,8 @@ import QRCode from 'qrcode';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { DB, MISC_ID } from './db.js';
-import { ALL_PACKS, T, fill } from './texts.js';
+import { DB, MISC_ID, plain } from './db.js';
+import { ALL_PACKS, B, T, fill } from './texts.js';
 import { buildSoundSticker, checkFfmpeg, probe, sendSoundSticker } from './soundsticker.js';
 
 // ======================= الإعدادات =======================
@@ -33,6 +34,7 @@ const PAIR_NUMBER = (process.env.PAIR_NUMBER || '').replace(/\D/g, '');
 const DATA_DIR = process.env.DATA_DIR || './data';
 const AUTH_DIR = process.env.AUTH_DIR || './auth';
 const PAGE = 5; // كام ستيكر يتبعت في المرة الواحدة في المعرض
+const PER_LIST = 7; // كام اختيار في القائمة الواحدة (+ السابق والتالي والرجوع = 10)
 
 const db = new DB(DATA_DIR);
 const TMP = join(DATA_DIR, 'tmp');
@@ -42,8 +44,16 @@ mkdirSync(TMP, { recursive: true });
 const logger = pino({ level: process.env.LOG_LEVEL || 'error' });
 let sock;
 
+// الأزرار: bot = أزرار (الطريقة الأولى)، biz = أزرار (الطريقة التانية)، off = أرقام
+const BUTTON_MODES = ['bot', 'biz', 'off'];
+const buttonsMode = () => {
+  const m = db.setting('buttons', (process.env.BUTTONS || 'bot').toLowerCase());
+  return BUTTON_MODES.includes(m) ? m : 'bot';
+};
+
 // ======================= أدوات =======================
-const users = new Map(); // jid -> { step, ... }
+const menus = new Map(); // jid -> { options: [{id, title}], step }
+const pendings = new Map(); // jid -> الفيديو اللي مستني يختارله باكج
 const busy = new Set();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -100,48 +110,131 @@ function parseCaption(caption = '') {
   return { start, duration, title };
 }
 
-function dropPending(state) {
-  if (state?.pending?.path) rmSync(state.pending.path, { force: true });
+function dropPending(jid) {
+  const p = pendings.get(jid);
+  if (p) rmSync(p.path, { force: true });
+  pendings.delete(jid);
+}
+
+// ======================= القوائم والأزرار =======================
+// العقدة اللي واتساب محتاجها علشان يعرض الأزرار
+const BIZ_NODE = {
+  tag: 'biz',
+  attrs: {},
+  content: [{
+    tag: 'interactive',
+    attrs: { type: 'native_flow', v: '1' },
+    content: [{ tag: 'native_flow', attrs: { v: '9', name: 'mixed' } }],
+  }],
+};
+const BOT_NODE = { tag: 'bot', attrs: { biz_bot: '1' } };
+
+/**
+ * يبعت رسالة ومعاها اختيارات:
+ * 3 اختيارات أو أقل = أزرار، أكتر من كده = قائمة، ولو الأزرار مقفولة = أرقام.
+ * options: [{ id, title, desc? }]
+ */
+async function menu(who, body, options, { step } = {}) {
+  menus.set(who.jid, { options, step });
+  const mode = buttonsMode();
+  if (mode === 'off') {
+    const lines = options.map((o, i) => `*${i + 1}.* ${o.title}${o.desc ? ` (${o.desc})` : ''}`);
+    return say(who.jid, `${body}\n\n${lines.join('\n')}\n\n🔢 ابعت رقم الاختيار`);
+  }
+  const buttons = options.length <= 3
+    ? options.map((o) => ({
+        name: 'quick_reply',
+        buttonParamsJson: JSON.stringify({ display_text: o.title, id: o.id }),
+      }))
+    : [{
+        name: 'single_select',
+        buttonParamsJson: JSON.stringify({
+          title: B.openList,
+          button_text: B.openList,
+          sections: [{
+            title: B.openList,
+            rows: options.map((o) => ({ id: o.id, title: o.title, description: o.desc || '' })),
+          }],
+        }),
+      }];
+  const content = { interactiveMessage: { body: { text: body }, nativeFlowMessage: { messageVersion: 1, buttons } } };
+  const m = generateWAMessageFromContent(who.jid, content, { userJid: sock.user?.id });
+  await sock.relayMessage(who.jid, m.message, {
+    messageId: m.key.id,
+    additionalNodes: mode === 'biz' ? [BIZ_NODE] : [BIZ_NODE, BOT_NODE],
+  });
+  keep(m);
+}
+
+// قائمة طويلة مقسومة صفحات: items + السابق/التالي + extra
+function paged(items, page, navId, extra) {
+  const per = buttonsMode() === 'off' ? 1000 : PER_LIST;
+  const pages = Math.max(1, Math.ceil(items.length / per));
+  const p = Math.min(Math.max(0, page), pages - 1);
+  const opts = items.slice(p * per, p * per + per);
+  if (p > 0) opts.push({ id: `${navId}:${p - 1}`, title: B.prev });
+  if (p < pages - 1) opts.push({ id: `${navId}:${p + 1}`, title: B.next });
+  return [...opts, ...extra];
+}
+
+// لما حد يدوس على زرار أو يختار من قائمة
+function tappedChoice(content) {
+  const t = content.templateButtonReplyMessage;
+  if (t?.selectedId) return { id: t.selectedId, title: t.selectedDisplayText };
+  const b = content.buttonsResponseMessage;
+  if (b?.selectedButtonId) return { id: b.selectedButtonId, title: b.selectedDisplayText };
+  const l = content.listResponseMessage;
+  if (l?.singleSelectReply?.selectedRowId) return { id: l.singleSelectReply.selectedRowId, title: l.title };
+  const i = content.interactiveResponseMessage;
+  if (i) {
+    let id;
+    try {
+      const p = JSON.parse(i.nativeFlowResponseMessage?.paramsJson || '{}');
+      id = p.id ?? p.selected_row_id ?? p.row_id;
+    } catch { /* مش JSON */ }
+    if (!id) console.log('⚠️ رد زرار مش مفهوم:', JSON.stringify(i));
+    return { id, title: i.body?.text };
+  }
+  return null;
 }
 
 // ======================= الشاشات =======================
 async function showWelcome(who) {
-  users.set(who.jid, { step: 'home' });
-  await say(who.jid, fill(T.welcome, { name: who.name, bot: BOT_NAME }));
+  await menu(who, fill(T.welcome, { name: who.name, bot: BOT_NAME }), [
+    { id: 'gal', title: B.gallery },
+    { id: 'new', title: B.create },
+  ]);
 }
 
 async function showCreate(who) {
-  users.set(who.jid, { step: 'create' });
-  await say(who.jid, fill(T.create, { max: MAX_SECONDS }));
+  await menu(who, fill(T.create, { max: MAX_SECONDS }), [{ id: 'home', title: B.home }], { step: 'create' });
 }
 
-async function showChoosePack(who, pending) {
-  const packs = db.packs();
-  users.set(who.jid, { step: 'choose', pending, menu: packs.map((p) => p.id) });
-  const list = packs.map((p, i) => `*${i + 1}.* ${p.name}`).join('\n');
-  await say(who.jid, fill(T.choosePack, { list }));
+async function showChoosePack(who, page = 0) {
+  const items = db.packs().map((p) => ({ id: `go:${p.id}`, title: p.name }));
+  await menu(who, T.choosePack, paged(items, page, 'gop', [{ id: 'cancel', title: B.cancel }]));
 }
 
-async function showGallery(who) {
+async function showGallery(who, page = 0) {
   if (!db.count()) {
-    users.set(who.jid, { step: 'home' });
-    return say(who.jid, T.noPacks);
+    return menu(who, T.noPacks, [{ id: 'new', title: B.create }, { id: 'home', title: B.home }]);
   }
-  const menu = [{ id: 'all', name: ALL_PACKS }, ...db.menuPacks()];
-  users.set(who.jid, { step: 'gallery', menu: menu.map((p) => p.id) });
-  const list = menu
-    .map((p, i) => `*${i + 1}.* ${p.name} (${p.id === 'all' ? db.count() : db.count(p.id)})`)
-    .join('\n');
-  await say(who.jid, fill(T.gallery, { list }));
+  const count = (n) => fill(B.stickers, { n });
+  const items = [
+    { id: 'pk:all:0', title: ALL_PACKS, desc: count(db.count()) },
+    ...db.menuPacks().map((p) => ({ id: `pk:${p.id}:0`, title: p.name, desc: count(db.count(p.id)) })),
+  ];
+  await menu(who, T.gallery, paged(items, page, 'gal', [{ id: 'home', title: B.home }]));
 }
 
 async function showPack(who, pid, offset = 0) {
   const all = db.stickers(pid === 'all' ? undefined : pid);
-  const packName = pid === 'all' ? ALL_PACKS : db.packName(pid);
-  users.set(who.jid, { step: 'pack', pid, offset: offset + PAGE });
-  if (!all.length) return say(who.jid, T.packEmpty);
+  const nav = [{ id: 'gal', title: B.back }, { id: 'home', title: B.home }];
+  if (!all.length) return menu(who, T.packEmpty, nav);
+  if (offset >= all.length) offset = 0;
 
   const page = all.slice(offset, offset + PAGE);
+  const packName = pid === 'all' ? ALL_PACKS : db.packName(pid);
   if (offset === 0) await say(who.jid, fill(T.packHeader, { pack: packName, count: all.length }));
   for (const s of page) {
     await deliver(who.jid, s);
@@ -154,8 +247,8 @@ async function showPack(who, pid, offset = 0) {
     return line;
   });
   const left = all.length - offset - PAGE;
-  const more = left > 0 ? fill(T.packMore, { n: Math.min(PAGE, left) }) : '';
-  await say(who.jid, fill(T.packFooter, { list: lines.join('\n'), more }));
+  if (left > 0) nav.unshift({ id: `pk:${pid}:${offset + PAGE}`, title: fill(B.more, { n: Math.min(PAGE, left) }) });
+  await menu(who, fill(T.packFooter, { list: lines.join('\n') }), nav);
 }
 
 // يبعت ستيكر محفوظ
@@ -169,9 +262,14 @@ async function deliver(jid, s) {
 }
 
 // ======================= النشر =======================
-async function publish(who, state, pid) {
-  const { pending } = state;
-  users.set(who.jid, { step: 'home' });
+async function publish(who, pid) {
+  const pending = pendings.get(who.jid);
+  if (!pending) {
+    await say(who.jid, T.videoFirst);
+    return showCreate(who);
+  }
+  pendings.delete(who.jid);
+  menus.delete(who.jid);
   await say(who.jid, T.working);
   const id = db.nextStickerId();
   const outBase = join(db.files, String(id));
@@ -199,7 +297,11 @@ async function publish(who, state, pid) {
     });
     console.log(`✅ ستيكر ${id} اتنشر في ${db.packName(pid)} من ${who.name}`);
     await deliver(who.jid, sticker);
-    await say(who.jid, fill(T.published, { pack: db.packName(pid), id }));
+    await menu(who, fill(T.published, { pack: db.packName(pid), id }), [
+      { id: 'gal', title: B.galleryShort },
+      { id: 'new', title: B.newSticker },
+      { id: `del:${id}`, title: B.delete },
+    ]);
   } catch (e) {
     rmSync(`${outBase}.webp`, { force: true });
     rmSync(`${outBase}.ogg`, { force: true });
@@ -209,6 +311,32 @@ async function publish(who, state, pid) {
     await say(who.jid, T.failed);
   } finally {
     rmSync(pending.path, { force: true });
+  }
+}
+
+async function deleteSticker(who, id) {
+  const s = db.get(id);
+  if (!s) return say(who.jid, T.notFound);
+  if (s.owner !== who.owner && !who.admin) return say(who.jid, T.notYours);
+  db.deleteSticker(s.id);
+  await say(who.jid, fill(T.deleted, { id: s.id }));
+}
+
+// كل زرار ليه id بيقول هو بيعمل إيه، فحتى الأزرار القديمة بتشتغل
+async function act(who, id) {
+  const [a, x, y] = String(id).split(':');
+  switch (a) {
+    case 'gal': return showGallery(who, Number(x) || 0);
+    case 'new': return showCreate(who);
+    case 'pk': return showPack(who, x === 'all' ? 'all' : Number(x), Number(y) || 0);
+    case 'go': return publish(who, Number(x));
+    case 'gop': return showChoosePack(who, Number(x) || 0);
+    case 'cancel':
+      dropPending(who.jid);
+      await say(who.jid, T.cancelled);
+      return showWelcome(who);
+    case 'del': return deleteSticker(who, Number(x));
+    default: return showWelcome(who);
   }
 }
 
@@ -241,11 +369,28 @@ async function adminCommand(who, text) {
       const list = db.menuPacks().map((p) => `• ${p.name} (${db.count(p.id)})`).join('\n');
       return say(who.jid, `📦 *الباكجات:*\n${list}\n\nكل الستيكرات: ${db.count()}`);
     }
+    case '/buttons': {
+      const wanted = { on: 'bot', bot: 'bot', 1: 'bot', biz: 'biz', 2: 'biz', off: 'off', 0: 'off' }[arg.toLowerCase()];
+      const names = { bot: 'أزرار (الطريقة الأولى)', biz: 'أزرار (الطريقة التانية)', off: 'أرقام' };
+      if (!wanted) {
+        return say(
+          who.jid,
+          `🔘 دلوقتي: *${names[buttonsMode()]}*\n\n` +
+            '/buttons on ← أزرار (الطريقة الأولى)\n' +
+            '/buttons biz ← أزرار (الطريقة التانية)\n' +
+            '/buttons off ← أرقام بدل الأزرار',
+        );
+      }
+      db.setSetting('buttons', wanted);
+      await say(who.jid, `✅ بقت: *${names[wanted]}*`);
+      return showWelcome(who);
+    }
     default:
       return say(
         who.jid,
         '🛠 *أوامر الأدمن:*\n' +
           '/addpack اسم، اسم تاني\n/delpack اسم\n/renamepack القديم = الجديد\n/packs\n' +
+          '/buttons on أو off ← الأزرار\n' +
           'امسح رقم ← تمسح أي ستيكر',
       );
   }
@@ -263,33 +408,24 @@ async function onVideo(who, media) {
     rmSync(path, { force: true });
     return say(who.jid, info?.hasVideo ? T.noAudio : T.noVideo);
   }
-  dropPending(users.get(who.jid));
-  const pending = { path, ...parseCaption(media.caption || '') };
-  if (!db.packs().length) {
-    return publish(who, { pending }, MISC_ID);
-  }
-  await showChoosePack(who, pending);
+  dropPending(who.jid);
+  pendings.set(who.jid, { path, ...parseCaption(media.caption || '') });
+  if (!db.packs().length) return publish(who, MISC_ID);
+  await showChoosePack(who);
 }
 
 async function onText(who, raw) {
   const text = toAsciiDigits(raw).trim();
-  const state = users.get(who.jid) || { step: 'home' };
 
   if (/^(امسح|مسح|احذف)\s*(كل\s*)?بياناتي$|^delete my data$/i.test(text)) {
-    dropPending(state);
+    dropPending(who.jid);
     const mine = db.byOwner(who.owner);
     for (const s of mine) db.deleteSticker(s.id);
-    users.delete(who.jid);
+    menus.delete(who.jid);
     return say(who.jid, fill(T.dataDeleted, { n: mine.length }));
   }
   const del = text.match(/^(?:امسح|مسح|احذف|delete)\s*#?\s*(\d+)$/i);
-  if (del) {
-    const s = db.get(Number(del[1]));
-    if (!s) return say(who.jid, T.notFound);
-    if (s.owner !== who.owner && !who.admin) return say(who.jid, T.notYours);
-    db.deleteSticker(s.id);
-    return say(who.jid, fill(T.deleted, { id: s.id }));
-  }
+  if (del) return deleteSticker(who, Number(del[1]));
   if (/^(ستيكراتي|my stickers)$/i.test(text)) {
     const mine = db.byOwner(who.owner);
     if (!mine.length) return say(who.jid, T.myStickersEmpty);
@@ -298,32 +434,18 @@ async function onText(who, raw) {
   }
   if (who.admin && text.startsWith('/')) return adminCommand(who, text);
 
-  const n = /^\d+$/.test(text) ? Number(text) : null;
-  switch (state.step) {
-    case 'choose':
-      if (n === 0) {
-        dropPending(state);
-        await say(who.jid, T.cancelled);
-        return showWelcome(who);
-      }
-      if (n && state.menu[n - 1] !== undefined) return publish(who, state, state.menu[n - 1]);
-      return say(who.jid, T.pickNumber);
-    case 'gallery':
-      if (n === 0) return showWelcome(who);
-      if (n && state.menu[n - 1] !== undefined) return showPack(who, state.menu[n - 1], 0);
-      return say(who.jid, T.pickNumber);
-    case 'pack':
-      if (text === '+' || text === '➕' || /^(المزيد|كمان)$/.test(text)) return showPack(who, state.pid, state.offset);
-      if (n === 0) return showGallery(who);
-      return say(who.jid, T.pickNumber);
-    case 'create':
-      if (n === 0) return showWelcome(who);
-      return showCreate(who);
-    default:
-      if (n === 1) return showGallery(who);
-      if (n === 2) return showCreate(who);
-      return showWelcome(who);
+  // رقم من القائمة، أو اسم الزرار نفسه
+  const current = menus.get(who.jid);
+  const options = current?.options || [];
+  if (/^\d+$/.test(text) && options[Number(text) - 1]) return act(who, options[Number(text) - 1].id);
+  const byTitle = options.find((o) => plain(o.title) === plain(text));
+  if (byTitle) return act(who, byTitle.id);
+  if (/^(\+|➕|كمان|المزيد)$/.test(text)) {
+    const more = options.find((o) => o.title.startsWith('➕'));
+    if (more) return act(who, more.id);
   }
+  if (current?.step === 'create') return showCreate(who);
+  return showWelcome(who);
 }
 
 async function onMessage(msg) {
@@ -336,13 +458,16 @@ async function onMessage(msg) {
   const doc = content.documentMessage;
   const video =
     content.videoMessage || content.ptvMessage || (doc?.mimetype?.startsWith('video/') ? doc : null);
-  const text = content.conversation || content.extendedTextMessage?.text || '';
-  console.log(`📩 ${who.name} (${who.number ? '+' + who.number : 'lid ' + who.lid}): ${video ? '[فيديو]' : text || '[رسالة]'}`);
+  const choice = tappedChoice(content);
+  const text = content.conversation || content.extendedTextMessage?.text || choice?.title || '';
+  const what = video ? '[فيديو]' : choice?.id ? `[زرار ${choice.id}]` : text || '[رسالة]';
+  console.log(`📩 ${who.name} (${who.number ? '+' + who.number : 'lid ' + who.lid}): ${what}`);
 
   if (busy.has(jid)) return say(jid, T.busy);
   busy.add(jid);
   try {
     if (video) await onVideo(who, { msg, caption: video.caption, fileLength: video.fileLength });
+    else if (choice?.id) await act(who, choice.id);
     else if (text) await onText(who, text);
     else await showWelcome(who);
   } catch (e) {

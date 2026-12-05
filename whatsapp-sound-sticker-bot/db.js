@@ -19,6 +19,7 @@ export class DB {
     this.data = existsSync(this.path)
       ? JSON.parse(readFileSync(this.path, 'utf8'))
       : { nextPack: 1, nextSticker: 1, packs: [], stickers: [], seeded: false };
+    this.data.settings ??= {};
     if (!this.data.seeded) {
       for (const name of DEFAULT_PACKS) this.addPack(name);
       this.data.seeded = true;
@@ -31,6 +32,10 @@ export class DB {
     writeFileSync(tmp, JSON.stringify(this.data, null, 1));
     renameSync(tmp, this.path);
   }
+
+  // ---------- settings (changed from WhatsApp by the admin)
+  setting(key, fallback) { return this.data.settings[key] ?? fallback; }
+  setSetting(key, value) { this.data.settings[key] = value; this.save(); }
 
   // ---------- packs
   packs() { return this.data.packs; }
