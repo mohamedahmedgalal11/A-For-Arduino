@@ -32,7 +32,14 @@ DB_PATH = os.environ.get("DB_PATH", str(Path(__file__).with_name("stickers.db"))
 TG_DOWNLOAD_LIMIT = 20 * 1024 * 1024  # حد تحميل الملفات في Bot API
 PAGE_SIZE = 8
 MAX_TITLE = 40
-MISC_NAME = "متنوع"  # الستيكرات اللي مالهاش باكج (pack_id = 0)
+MISC_NAME = "📦 متنوع"  # الستيكرات اللي مالهاش باكج (pack_id = 0)
+ALL_ID, ALL_NAME = -1, "⭐ كل الأقسام"  # بيعرض كل الستيكرات مع بعض
+# الباكجات اللي بتتعمل أول مرة البوت يشتغل (تقدر تغيرها بعد كده بأوامر الأدمن)
+DEFAULT_PACKS = [
+    "🎬 قفشات أفلام", "😂 ميمز مصرية", "😮 رياكشنات", "🐱 قطط", "⚽ كورة",
+    "🔥 ترند تيك توك", "🎌 أنمي", "🎮 ألعاب وجيمنج", "💘 حب ورومانسية", "🤣 ضحك وكوميديا",
+    "🌙 رمضان وأعياد", "🕌 ديني", "📺 مسلسلات مصرية", "🎙 برامج وإعلام",
+]
 
 TIME_RE = re.compile(r"^\s*([\d:.]+)\s*-\s*([\d:.]+)\s*$")
 
@@ -55,6 +62,12 @@ def db() -> sqlite3.Connection:
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(stickers)")}
     if "pack_id" not in cols:  # نسخة قديمة من قاعدة البيانات
         conn.execute("ALTER TABLE stickers ADD COLUMN pack_id INTEGER NOT NULL DEFAULT 0")
+    conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+    if not conn.execute("SELECT 1 FROM meta WHERE key = 'seeded'").fetchone():
+        # أول مرة بس: نضيف الباكجات الأساسية (لو الأدمن مسح واحد بعد كده مش هيرجع)
+        conn.executemany("INSERT OR IGNORE INTO packs (name) VALUES (?)", [(n,) for n in DEFAULT_PACKS])
+        conn.execute("INSERT INTO meta (key, value) VALUES ('seeded', '1')")
+        conn.commit()
     return conn
 
 
@@ -87,6 +100,8 @@ def list_packs():
 
 
 def pack_name(pid: int) -> str | None:
+    if pid == ALL_ID:
+        return ALL_NAME
     if pid == 0:
         return MISC_NAME
     row = q_one("SELECT name FROM packs WHERE id = ?", (pid,))
@@ -94,6 +109,8 @@ def pack_name(pid: int) -> str | None:
 
 
 def add_pack(name: str) -> bool:
+    if find_pack(name):  # موجود (حتى لو بإيموجي مختلف)
+        return False
     try:
         q_exec("INSERT INTO packs (name) VALUES (?)", (name,))
         return True
@@ -101,8 +118,25 @@ def add_pack(name: str) -> bool:
         return False
 
 
+def plain(name: str) -> str:
+    """الاسم من غير الإيموجي اللي في أوله، علشان الأدمن يقدر يكتب /delpack قطط من غير 🐱"""
+    return re.sub(r"^[^\w]+", "", name).strip()
+
+
 def find_pack(name: str):
-    return q_one("SELECT * FROM packs WHERE name = ?", (name,))
+    for row in q_all("SELECT * FROM packs"):
+        if name in (row["name"], plain(row["name"])) or plain(name) == plain(row["name"]):
+            return row
+    return None
+
+
+def label(name: str) -> str:
+    """لو الاسم مافيهوش إيموجي في أوله نحط 📦"""
+    return name if plain(name) != name else f"📦 {name}"
+
+
+def grid(buttons: list, per_row: int = 2) -> list:
+    return [buttons[i:i + per_row] for i in range(0, len(buttons), per_row)]
 
 
 def delete_pack(pid: int) -> None:
@@ -132,10 +166,11 @@ def delete_sticker(sid: int) -> None:
 
 
 def pack_page(pid: int, page: int):
-    total = q_one("SELECT COUNT(*) FROM stickers WHERE pack_id = ?", (pid,))[0]
+    where, args = ("", ()) if pid == ALL_ID else ("WHERE pack_id = ?", (pid,))
+    total = q_one(f"SELECT COUNT(*) FROM stickers {where}", args)[0]
     rows = q_all(
-        "SELECT * FROM stickers WHERE pack_id = ? ORDER BY id DESC LIMIT ? OFFSET ?",
-        (pid, PAGE_SIZE, page * PAGE_SIZE),
+        f"SELECT * FROM stickers {where} ORDER BY id DESC LIMIT ? OFFSET ?",
+        (*args, PAGE_SIZE, page * PAGE_SIZE),
     )
     return rows, total
 
@@ -231,27 +266,31 @@ def choose_pack_kb(prefix: str, with_misc: bool = False) -> InlineKeyboardMarkup
     packs = [p for p in list_packs() if p["id"] != 0]
     if not packs:
         return None
-    rows = [[btn(f"📦 {p['name']}", f"{prefix}:{p['id']}")] for p in packs]
+    buttons = [btn(label(p["name"]), f"{prefix}:{p['id']}") for p in packs]
     if with_misc:
-        rows.append([btn(f"📦 {MISC_NAME}", f"{prefix}:0")])
-    return InlineKeyboardMarkup(rows)
+        buttons.append(btn(MISC_NAME, f"{prefix}:0"))
+    return InlineKeyboardMarkup(grid(buttons))
 
 
 def packs_view():
-    packs = [p for p in list_packs() if p["n"] > 0]
-    if not packs:
-        return "المعرض فاضي لسه 🙈\nاعمل أول ستيكر وتبقى انت الأول!", main_menu()
-    rows = [[btn(f"📦 {p['name']}  ({p['n']})", f"pk:{p['id']}:0")] for p in packs]
-    rows.append(HOME_BTN)
+    packs = list_packs()
     total = sum(p["n"] for p in packs)
-    return f"🎧 <b>معرض الستيكرات</b>\n{total} ستيكر في {len(packs)} باكج\n\nاختار باكج 👇", InlineKeyboardMarkup(rows)
+    if not packs and not total:
+        return "المعرض فاضي لسه 🙈\nاعمل أول ستيكر وتبقى انت الأول!", main_menu()
+    rows = [[btn(f"{ALL_NAME} ({total})", f"pk:{ALL_ID}:0")]]
+    rows += grid([btn(f"{label(p['name'])} ({p['n']})", f"pk:{p['id']}:0") for p in packs])
+    rows.append(HOME_BTN)
+    return f"🎧 <b>معرض الستيكرات</b>\n{total} ستيكر\n\nاختار القسم 👇", InlineKeyboardMarkup(rows)
 
 
 def pack_view(pid: int, page: int, is_admin: bool):
     name = pack_name(pid)
     rows_db, total = pack_page(pid, page)
-    if name is None or total == 0:
+    if name is None:
         return packs_view()
+    if total == 0:
+        return (f"<b>{html.escape(label(name))}</b>\n\nالقسم ده فاضي لسه 🙈\nاعمل ستيكر وابقى أول واحد فيه!",
+                InlineKeyboardMarkup([[btn("🎬 إنشاء ستيكر", "new")], [btn("🎧 كل الأقسام", "gal")]]))
     pages = (total + PAGE_SIZE - 1) // PAGE_SIZE
     rows = [
         [btn(f"🎵 {display_title(r)}" + (f" — {r['creator']}" if is_admin else ""), f"get:{r['id']}")]
@@ -264,8 +303,8 @@ def pack_view(pid: int, page: int, is_admin: bool):
         nav.append(btn("التالي ➡️", f"pk:{pid}:{page + 1}"))
     if nav:
         rows.append(nav)
-    rows.append([btn("📦 كل الباكجات", "gal")])
-    text = (f"📦 <b>{html.escape(name)}</b> ({total} ستيكر)\n"
+    rows.append([btn("🎧 رجوع للأقسام", "gal")])
+    text = (f"<b>{html.escape(label(name))}</b> ({total} ستيكر)\n"
             f"صفحة {page + 1} من {pages}\n\nدوس على أي ستيكر يتبعتلك 👇")
     return text, InlineKeyboardMarkup(rows)
 
