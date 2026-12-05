@@ -453,7 +453,17 @@ async def publish(reply_to, context: ContextTypes.DEFAULT_TYPE, user, pid: int) 
         await status.edit_text("حصلت مشكلة ❌ اتأكد إن الفيديو فيه صوت وجرب تاني.\n" + str(e)[:200])
 
 
-async def handle_text(update: Update, _: ContextTypes.DEFAULT_TYPE) -> None:
+DELETE_WORDS = ("امسح بياناتي", "امسح كل بياناتي", "delete my data")
+
+
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    t = " ".join(update.message.text.lower().split())
+    if any(w in t for w in DELETE_WORDS):  # سياسة الخصوصية: المستخدم يمسح بياناته
+        n = q_one("SELECT COUNT(*) FROM stickers WHERE user_id = ?", (update.effective_user.id,))[0]
+        q_exec("DELETE FROM stickers WHERE user_id = ?", (update.effective_user.id,))
+        context.user_data.clear()
+        await update.message.reply_text(f"🗑 اتمسحت كل بياناتك: {n} ستيكر.")
+        return
     await update.message.reply_text("اختار من تحت 👇", reply_markup=main_menu())
 
 

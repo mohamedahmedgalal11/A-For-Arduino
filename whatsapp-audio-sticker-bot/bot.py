@@ -408,6 +408,25 @@ async def publish(wa: WA, user_wa: str, creator: str, pid: int) -> None:
     )
 
 
+DELETE_WORDS = ("امسح بياناتي", "امسح كل بياناتي", "delete my data")
+
+
+def is_delete_request(text: str) -> bool:
+    t = " ".join(text.lower().split())
+    return any(w in t for w in DELETE_WORDS)
+
+
+def delete_user_data(user_wa: str) -> int:
+    """يمسح كل ستيكرات الشخص وملفاتها والفيديو المستني (سياسة الخصوصية)."""
+    rows = q_all("SELECT id FROM stickers WHERE wa_id = ?", (user_wa,))
+    for r in rows:
+        sticker_file(r["id"]).unlink(missing_ok=True)
+    with db() as c:
+        c.execute("DELETE FROM stickers WHERE wa_id = ?", (user_wa,))
+        c.execute("DELETE FROM pending WHERE wa_id = ?", (user_wa,))
+    return len(rows)
+
+
 # ======================= أوامر الأدمن =======================
 async def admin_command(wa: WA, text: str) -> None:
     cmd, _, arg = text.partition(" ")
@@ -483,7 +502,11 @@ async def handle_message(msg: dict, contact_name: str) -> None:
 
             elif mtype == "text":
                 text = msg["text"]["body"].strip()
-                if is_admin and text.split(" ")[0].lower() in ("/addpack", "/delpack", "/renamepack", "/packs"):
+                if is_delete_request(text):
+                    n = delete_user_data(user_wa)
+                    await wa.text(f"🗑 اتمسحت كل بياناتك: {n} ستيكر، وأي فيديو كان مستني.\n"
+                                  "ولو بعتلنا تاني هنعتبرك مستخدم جديد 👋")
+                elif is_admin and text.split(" ")[0].lower() in ("/addpack", "/delpack", "/renamepack", "/packs"):
                     await admin_command(wa, text)
                 else:
                     await show_welcome(wa, name)
