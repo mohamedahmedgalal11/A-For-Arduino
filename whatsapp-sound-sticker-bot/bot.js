@@ -27,6 +27,7 @@ import { ALL_PACKS, B, T, fill } from './texts.js';
 import { buildSoundSticker, checkFfmpeg, labelSticker, probe, sendSoundSticker } from './soundsticker.js';
 
 // ======================= الإعدادات =======================
+const VERSION = '3'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
 const BOT_NAME = process.env.BOT_NAME || 'ستيكر صوت';
 // الاسم اللي بيظهر تحت الستيكر في واتساب: «الاسم • اسم الباكج»
 const stickerName = () => db.setting('stickerName', process.env.STICKER_NAME || BOT_NAME);
@@ -696,7 +697,7 @@ async function start() {
 
   sock.ev.on('messages.upsert', ({ messages, type }) => {
     if (type !== 'notify') return;
-    for (const m of messages) onMessage(m);
+    for (const m of messages) onMessage(m).catch((e) => console.error('❌ error:', e));
   });
 }
 
@@ -706,5 +707,5 @@ try {
   console.error(`❌ ${e.message}\nنزّل ffmpeg كامل (فيه libwebp و libopus) وتأكد إنه في الـ PATH.`);
   process.exit(1);
 }
-console.log(`🎧 ${BOT_NAME} بيبدأ... (الأدمن: ${ADMINS.length ? ADMINS.join(', ') : 'مفيش'})`);
+console.log(`🎧 ${BOT_NAME} بيبدأ... نسخة ${VERSION} (الأدمن: ${ADMINS.length ? ADMINS.join(', ') : 'مفيش'})`);
 start();
