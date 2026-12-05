@@ -98,5 +98,4 @@ export class DB {
     this.save();
     return true;
   }
-  byOwner(owner) { return this.data.stickers.filter((s) => s.owner === owner); }
 }

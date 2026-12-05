@@ -23,14 +23,16 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DB, MISC_ID, plain } from './db.js';
-import { ALL_PACKS, B, T, fill } from './texts.js';
+import { ALL_PACKS, B, STICKER_LABEL, T, fill } from './texts.js';
 import { buildSoundSticker, checkFfmpeg, labelSticker, probe, sendSoundSticker } from './soundsticker.js';
 
 // ======================= الإعدادات =======================
-const VERSION = '3'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
+const VERSION = '4'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
 const BOT_NAME = process.env.BOT_NAME || 'ستيكر صوت';
-// الاسم اللي بيظهر تحت الستيكر في واتساب: «الاسم • اسم الباكج»
-const stickerName = () => db.setting('stickerName', process.env.STICKER_NAME || BOT_NAME);
+// الاسم الثابت اللي بيظهر تحت الستيكر في واتساب: «الاسم • اسم الباكج»
+// بيتكتب في texts.js، ومحدش يقدر يغيّره غير الأدمن بأمر /stickername
+const stickerName = () => db.setting('label', STICKER_LABEL);
+const ADMIN_PAGE = 9; // كام ستيكر في كل صفحة في لوحة الأدمن
 const MAX_SECONDS = Math.min(10, Math.max(1, Number(process.env.MAX_SECONDS) || 6));
 const MAX_MB = Number(process.env.MAX_MB) || 64;
 const ADMINS = (process.env.ADMIN_NUMBERS || '').split(',').map((s) => s.replace(/\D/g, '')).filter(Boolean);
@@ -90,9 +92,11 @@ function toAsciiDigits(s) {
 }
 
 const pnCache = new Map(); // lid -> phone number
+const pnMiss = new Map(); // lid -> آخر مرة دوّرنا وما لقيناش
 async function phoneForLid(lidJid) {
   const lid = jidNormalizedUser(lidJid);
   if (pnCache.has(lid)) return pnCache.get(lid);
+  if (Date.now() - (pnMiss.get(lid) || 0) < 60 * 1000) return null;
   let pn = null;
   try {
     const found = await Promise.race([
@@ -101,7 +105,8 @@ async function phoneForLid(lidJid) {
     ]);
     pn = found ? jidNormalizedUser(found).split('@')[0] : null;
   } catch { /* مش لازم */ }
-  pnCache.set(lid, pn);
+  if (pn) pnCache.set(lid, pn);
+  else pnMiss.set(lid, Date.now());
   return pn;
 }
 
@@ -122,7 +127,33 @@ async function identify(msg) {
   };
 }
 
-// "0:05-0:10 اسم الستيكر" -> { start: 5, duration: 5, title: 'اسم الستيكر' }
+// الستيكر ده بتاع الشخص ده؟ (بنقارن بالرقم أو بالـ lid)
+function isOwner(s, who) {
+  return s.owner === who.owner
+    || (who.number && (s.owner === who.number || s.ownerNumber === who.number))
+    || (who.lid && (s.owner === `lid:${who.lid}` || s.ownerLid === who.lid));
+}
+
+const lidOf = (s) => s.ownerLid || (s.owner?.startsWith('lid:') ? s.owner.slice(4) : null);
+
+// رقم صاحب الستيكر، أو null لو واتساب مخبّيه
+function ownerPhone(s) {
+  const lid = lidOf(s);
+  if (s.ownerNumber && s.ownerNumber !== lid) return s.ownerNumber; // النسخ القديمة كانت بتحط الـ lid مكان الرقم
+  if (s.owner && !s.owner.startsWith('lid:')) return s.owner;
+  return (lid && pnCache.get(`${lid}@lid`)) || null;
+}
+
+// قبل ما نعرض ستيكرات للأدمن: نشوف لو واتساب عرّفنا أرقام الناس المخفية
+async function resolvePhones(list) {
+  const lids = new Set(list.filter((s) => !ownerPhone(s) && lidOf(s)).map(lidOf));
+  await Promise.all([...lids].map((lid) => phoneForLid(`${lid}@lid`)));
+}
+
+const creatorLine = (s) => `👤 ${s.ownerName} · ${ownerPhone(s) ? `📞 +${ownerPhone(s)}` : B.hidden}`;
+const dateOf = (s) => new Date(s.created).toLocaleDateString('en-GB', { day: 'numeric', month: 'numeric' });
+
+// "0:05-0:10" -> { start: 5, duration: 5 }   (الكلام التاني مع الفيديو بيتجاهل: اسم الستيكر ثابت)
 function parseCaption(caption = '') {
   const c = toAsciiDigits(caption);
   const toSec = (x) => x.split(':').reduce((acc, part) => acc * 60 + Number(part), 0);
@@ -134,8 +165,7 @@ function parseCaption(caption = '') {
     const end = toSec(m[2]);
     if (end > start) duration = Math.min(MAX_SECONDS, end - start);
   }
-  const title = (m ? c.replace(m[0], '') : c).replace(/\s+/g, ' ').trim().slice(0, 40);
-  return { start, duration, title };
+  return { start, duration };
 }
 
 function dropPending(jid) {
@@ -302,10 +332,12 @@ async function votedChoice(msg, update) {
 
 // ======================= الشاشات =======================
 async function showWelcome(who) {
-  await menu(who, fill(T.welcome, { name: who.name, bot: BOT_NAME }), [
+  const options = [
     { id: 'gal', title: B.gallery },
     { id: 'new', title: B.create },
-  ]);
+  ];
+  if (who.admin) options.push({ id: 'adm', title: B.adminPanel });
+  await menu(who, fill(T.welcome, { name: who.name, bot: BOT_NAME }), options);
 }
 
 async function showCreate(who) {
@@ -349,12 +381,14 @@ async function showPack(who, pid, offset = 0) {
     }
     await sleep(700);
   }
+  if (who.admin) await resolvePhones(page);
   const lines = page.map((s) => {
-    let line = `🆔 *${s.id}* ${s.title || ''}`.trim();
+    let line = `🆔 *${s.id}*`;
     if (pid === 'all') line += ` · ${db.packName(s.pack)}`;
-    if (who.admin) line += `\n    👤 ${s.ownerName} +${s.ownerNumber}`;
+    if (who.admin) line += `\n    ${creatorLine(s)}`;
     return line;
   });
+  if (who.admin) nav.unshift({ id: `adm:pick:${pid}:${offset}`, title: B.delPick });
   const left = all.length - offset - PAGE;
   if (left > 0) nav.unshift({ id: `pk:${pid}:${offset + PAGE}`, title: fill(B.more, { n: Math.min(PAGE, left) }) });
   await menu(who, fill(T.packFooter, { list: lines.join('\n') }), nav);
@@ -402,10 +436,10 @@ async function publish(who, pid) {
     sticker = db.addSticker({
       id,
       pack: pid,
-      title: pending.title,
       owner: who.owner,
       ownerName: who.name,
-      ownerNumber: who.number || who.lid,
+      ownerNumber: who.number || null,
+      ownerLid: who.lid || null,
       created: new Date().toISOString(),
       seconds: built.seconds,
       waveform: built.waveform,
@@ -437,15 +471,16 @@ async function publish(who, pid) {
 async function deleteSticker(who, id) {
   const s = db.get(id);
   if (!s) return say(who.jid, T.notFound);
-  if (s.owner !== who.owner && !who.admin) return say(who.jid, T.notYours);
+  if (!isOwner(s, who) && !who.admin) return say(who.jid, T.notYours);
   db.deleteSticker(s.id);
   await say(who.jid, fill(T.deleted, { id: s.id }));
 }
 
 // كل زرار ليه id بيقول هو بيعمل إيه، فحتى الأزرار القديمة بتشتغل
 async function act(who, id) {
-  const [a, x, y] = String(id).split(':');
+  const [a, x, y, z] = String(id).split(':');
   switch (a) {
+    case 'adm': return who.admin ? adminAct(who, x, y, z) : showWelcome(who);
     case 'gal': return showGallery(who, Number(x) || 0);
     case 'new': return showCreate(who);
     case 'pk': return showPack(who, x === 'all' ? 'all' : Number(x), Number(y) || 0);
@@ -480,6 +515,115 @@ async function testModes(who) {
 }
 
 // ======================= الأدمن =======================
+const owners = () => new Set(db.stickers().map((s) => s.owner)).size;
+
+async function showAdmin(who) {
+  await menu(who, fill(T.admPanel, { stickers: db.count(), people: owners(), packs: db.packs().length }), [
+    { id: 'adm:list:0', title: B.admAll },
+    { id: 'adm:pick:list:0', title: B.admDelete },
+    { id: 'adm:wipe', title: B.admWipe },
+    { id: 'adm:people', title: B.admPeople },
+    { id: 'adm:packs', title: B.admPacks },
+    { id: 'adm:settings', title: B.admSettings },
+    { id: 'home', title: B.home },
+  ]);
+}
+
+// ليستة بكل الستيكرات: رقمه، الباكج، التاريخ، واسم ورقم اللي عمله
+async function showAllStickers(who, offset = 0) {
+  const all = db.stickers();
+  if (!all.length) return menu(who, T.admEmpty, [{ id: 'adm', title: B.admBack }, { id: 'home', title: B.home }]);
+  if (offset >= all.length) offset = 0;
+  const page = all.slice(offset, offset + ADMIN_PAGE);
+  await resolvePhones(page);
+  const list = page
+    .map((s) => `🆔 *${s.id}* · ${db.packName(s.pack)} · ${dateOf(s)}\n    ${creatorLine(s)}`)
+    .join('\n\n');
+  const options = [];
+  const left = all.length - offset - ADMIN_PAGE;
+  if (left > 0) options.push({ id: `adm:list:${offset + ADMIN_PAGE}`, title: fill(B.more, { n: Math.min(ADMIN_PAGE, left) }) });
+  options.push({ id: `adm:pick:list:${offset}`, title: B.delPick }, { id: 'adm', title: B.admBack });
+  const body = fill(T.admList, { from: offset + 1, to: offset + page.length, count: all.length, list });
+  await menu(who, body, options);
+}
+
+// يختار ستيكر يمسحه (من الليستة، أو من الباكج اللي بيتفرج عليه)
+async function pickDelete(who, src, offset = 0) {
+  let list;
+  if (src === 'list') list = db.stickers().slice(offset, offset + ADMIN_PAGE);
+  else list = db.stickers(src === 'all' ? undefined : Number(src)).slice(offset, offset + PAGE);
+  if (!list.length) list = db.stickers().slice(0, ADMIN_PAGE);
+  if (!list.length) return menu(who, T.admEmpty, [{ id: 'adm', title: B.admBack }, { id: 'home', title: B.home }]);
+  const options = list.map((s) => ({ id: `adm:ask:${s.id}`, title: `🆔 ${s.id} · ${s.ownerName}`.slice(0, 60) }));
+  options.push({ id: 'adm', title: B.admBack });
+  await menu(who, T.delPickQ, options);
+}
+
+async function askDelete(who, id) {
+  const s = db.get(id);
+  if (!s) return say(who.jid, T.notFound);
+  await resolvePhones([s]);
+  try {
+    await deliver(who.jid, s); // علشان تسمعه قبل ما تمسحه
+  } catch (e) {
+    console.error(`❌ ستيكر ${s.id} ما اتبعتش:`, e.message);
+  }
+  await menu(who, fill(T.delAsk, { id: s.id, pack: db.packName(s.pack), creator: creatorLine(s) }), [
+    { id: `adm:yes:${s.id}`, title: B.yesDelete },
+    { id: 'adm', title: B.no },
+  ]);
+}
+
+async function showPeople(who) {
+  await resolvePhones(db.stickers());
+  const byOwner = new Map();
+  for (const s of db.stickers()) {
+    const p = byOwner.get(s.owner) || { s, count: 0 };
+    p.count++;
+    byOwner.set(s.owner, p);
+  }
+  const list = [...byOwner.values()]
+    .sort((a, b) => b.count - a.count)
+    .map(({ s, count }) => `${creatorLine(s)} · ${fill(B.stickers, { n: count })}`)
+    .join('\n');
+  await menu(who, list ? fill(T.people, { list }) : T.admEmpty, [{ id: 'adm', title: B.admBack }, { id: 'home', title: B.home }]);
+}
+
+async function adminAct(who, action, p1, p2) {
+  switch (action) {
+    case 'list': return showAllStickers(who, Number(p1) || 0);
+    case 'pick': return pickDelete(who, p1, Number(p2) || 0);
+    case 'ask': return askDelete(who, Number(p1));
+    case 'yes':
+      await deleteSticker(who, Number(p1));
+      return showAdmin(who);
+    case 'wipe':
+      if (!db.count()) return menu(who, T.admEmpty, [{ id: 'adm', title: B.admBack }, { id: 'home', title: B.home }]);
+      return menu(who, fill(T.wipeAsk, { n: db.count() }), [
+        { id: 'adm:wipeyes', title: B.yesWipe },
+        { id: 'adm', title: B.no },
+      ]);
+    case 'wipeyes': {
+      const all = db.stickers();
+      for (const s of all) db.deleteSticker(s.id);
+      console.log(`🧨 الأدمن مسح ${all.length} ستيكر`);
+      await say(who.jid, fill(T.wiped, { n: all.length }));
+      return showAdmin(who);
+    }
+    case 'people': return showPeople(who);
+    case 'packs': {
+      const list = db.menuPacks().map((p) => `• ${p.name} (${db.count(p.id)})`).join('\n');
+      return menu(who, fill(T.packsInfo, { list }), [{ id: 'adm', title: B.admBack }, { id: 'home', title: B.home }]);
+    }
+    case 'settings':
+      return menu(who, fill(T.settings, { label: stickerName(), mode: MODE_NAMES[buttonsMode()] }), [
+        { id: 'adm', title: B.admBack },
+        { id: 'home', title: B.home },
+      ]);
+    default: return showAdmin(who);
+  }
+}
+
 async function adminCommand(who, text) {
   const [cmd, ...rest] = text.split(/\s+/);
   const arg = rest.join(' ').trim();
@@ -516,7 +660,7 @@ async function adminCommand(who, text) {
             'علشان تغيّره ابعت: /stickername الاسم الجديد',
         );
       }
-      db.setSetting('stickerName', arg.slice(0, 100));
+      db.setSetting('label', arg.slice(0, 100));
       return say(who.jid, `✅ من دلوقتي الستيكرات هيظهر تحتها: *${stickerName()}* • اسم الباكج`);
     }
     case '/buttons': {
@@ -541,6 +685,7 @@ async function adminCommand(who, text) {
       return say(
         who.jid,
         '🛠 *أوامر الأدمن:*\n' +
+          'ابعت أي رسالة ← هيظهرلك اختيار «لوحة الأدمن»\n' +
           '/addpack اسم، اسم تاني\n/delpack اسم\n/renamepack القديم = الجديد\n/packs\n' +
           '/buttons ← شكل الاختيارات (تصويت، أزرار، قائمة، أرقام)\n' +
           '/stickername الاسم ← اللي بيظهر تحت الستيكر\n' +
@@ -572,7 +717,7 @@ async function onText(who, raw) {
 
   if (/^(امسح|مسح|احذف)\s*(كل\s*)?بياناتي$|^delete my data$/i.test(text)) {
     dropPending(who.jid);
-    const mine = db.byOwner(who.owner);
+    const mine = db.stickers().filter((s) => isOwner(s, who));
     for (const s of mine) db.deleteSticker(s.id);
     menus.delete(who.jid);
     return say(who.jid, fill(T.dataDeleted, { n: mine.length }));
@@ -580,9 +725,9 @@ async function onText(who, raw) {
   const del = text.match(/^(?:امسح|مسح|احذف|delete)\s*#?\s*(\d+)$/i);
   if (del) return deleteSticker(who, Number(del[1]));
   if (/^(ستيكراتي|my stickers)$/i.test(text)) {
-    const mine = db.byOwner(who.owner);
+    const mine = db.stickers().filter((s) => isOwner(s, who));
     if (!mine.length) return say(who.jid, T.myStickersEmpty);
-    const list = mine.map((s) => `🆔 *${s.id}* ${s.title || ''} · ${db.packName(s.pack)}`).join('\n');
+    const list = mine.map((s) => `🆔 *${s.id}* · ${db.packName(s.pack)}`).join('\n');
     return say(who.jid, fill(T.myStickers, { list }));
   }
   if (who.admin && text.startsWith('/')) return adminCommand(who, text);
@@ -662,6 +807,9 @@ async function start() {
     getMessage: async (key) => sent.get(key.id),
   });
   sock.ev.on('creds.update', saveCreds);
+  sock.ev.on('lid-mapping.update', ({ lid, pn }) => {
+    if (lid && pn) pnCache.set(jidNormalizedUser(lid), jidNormalizedUser(pn).split('@')[0]);
+  });
 
   sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
     if (qr) {
