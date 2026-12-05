@@ -7,6 +7,7 @@
   لكن يوزر اللي عمل كل ستيكر بيظهر للأدمن بس (ADMIN_IDS).
 """
 import asyncio
+import html
 import logging
 import os
 import re
@@ -128,13 +129,41 @@ async def convert(src: Path, out_dir: Path, rng) -> tuple[Path, Path]:
 
 # ---------- الأزرار ----------
 def main_menu() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[InlineKeyboardButton("🎧 معرض الستيكرات", callback_data="gal:0")]])
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🎧 الدخول لمعرض الستيكرات", callback_data="gal:0")],
+        [InlineKeyboardButton("🎬 إنشاء ستيكر ونشره", callback_data="new")],
+    ])
+
+
+def back_home() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="home")]])
+
+
+def welcome_text(bot_name: str, first_name: str) -> str:
+    return (
+        f"أهلاً بيك يا {html.escape(first_name)} في <b>{html.escape(bot_name)}</b> 🎧✨\n\n"
+        "هنا بتحوّل أي فيديو لـ <b>ستيكر صوتي</b> في ثواني،\n"
+        "تحفظه وتبعته لصحابك على واتساب وتليجرام 😎\n\n"
+        "وكمان تقدر تتفرج على ستيكرات الناس في المعرض وتحمّل اللي يعجبك 🔥\n\n"
+        "اختار من تحت 👇"
+    )
+
+
+def create_text() -> str:
+    return (
+        "🎬 <b>يلا نعمل ستيكر!</b>\n\n"
+        "ابعتلي الفيديو دلوقتي (فيديو عادي، فيديو دائري، أو GIF بصوت)\n\n"
+        "✍️ عايز تسميه؟ اكتب الاسم في <b>كابشن</b> الفيديو\n"
+        "✂️ عايز جزء معين؟ اكتب في الكابشن الوقت، مثلاً: <code>0:05-0:12</code>\n"
+        f"⏱ أقصى مدة: {int(MAX_SECONDS)} ثانية\n\n"
+        "📢 الستيكر هينزل في المعرض تلقائي أول ما يخلص."
+    )
 
 
 def gallery_view(page: int, is_admin: bool = False):
     rows, total = get_page(page)
     if total == 0:
-        return "المعرض فاضي لسه 🙈\nابعت فيديو وتبقى أول واحد!", None
+        return "المعرض فاضي لسه 🙈\nاعمل أول ستيكر وتبقى انت الأول!", main_menu()
     pages = (total + PAGE_SIZE - 1) // PAGE_SIZE
     buttons = [
         [InlineKeyboardButton(
@@ -150,22 +179,16 @@ def gallery_view(page: int, is_admin: bool = False):
         nav.append(InlineKeyboardButton("التالي ➡️", callback_data=f"gal:{page + 1}"))
     if nav:
         buttons.append(nav)
+    buttons.append([InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="home")])
     text = f"🎧 معرض الستيكرات ({total})\nصفحة {page + 1} من {pages}\n\nدوس على أي ستيكر يتبعتلك 👇"
     return text, InlineKeyboardMarkup(buttons)
 
 
 # ---------- الأوامر ----------
-async def start(update: Update, _: ContextTypes.DEFAULT_TYPE) -> None:
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
-        "أهلاً 👋\n"
-        "ابعتلي أي فيديو (أو فيديو دائري / GIF بصوت) وأنا أحولهولك ستيكر صوتي 🎧\n\n"
-        f"• الحد الأقصى: {int(MAX_SECONDS)} ثانية\n"
-        "• عايز جزء معين؟ اكتب في الكابشن مثلاً: 0:05-0:12\n\n"
-        "هرجعلك رسالة صوتية + ملف MP3.\n"
-        "📢 أي ستيكر بتعمله بينزل في معرض الستيكرات، والناس تقدر تحمّله.\n"
-        "• عايز تسميه؟ اكتب اسمه في كابشن الفيديو.\n"
-        "علشان تبعته واتساب: افتح الرسالة الصوتية ← مشاركة/Share ← واتساب.",
-        reply_markup=main_menu(),
+        welcome_text(context.bot.first_name, update.effective_user.first_name or ""),
+        parse_mode="HTML", reply_markup=main_menu(),
     )
 
 
@@ -217,7 +240,7 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def handle_text(update: Update, _: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text("ابعتلي فيديو علشان أعملهولك ستيكر 🎬", reply_markup=main_menu())
+    await update.message.reply_text("اختار من تحت 👇", reply_markup=main_menu())
 
 
 async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -226,7 +249,19 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     is_admin = user.id in ADMIN_IDS
 
-    if action == "gal":
+    if action == "home":
+        await q.answer()
+        text = welcome_text(context.bot.first_name, user.first_name or "")
+        if q.message.text:
+            await q.edit_message_text(text, parse_mode="HTML", reply_markup=main_menu())
+        else:
+            await q.message.reply_text(text, parse_mode="HTML", reply_markup=main_menu())
+
+    elif action == "new":
+        await q.answer()
+        await q.message.reply_text(create_text(), parse_mode="HTML", reply_markup=back_home())
+
+    elif action == "gal":
         await q.answer()
         text, kb = gallery_view(int(arg), is_admin)
         if q.message.text:  # رسالة نصية نقدر نعدلها
