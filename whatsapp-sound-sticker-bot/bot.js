@@ -30,7 +30,7 @@ import {
 } from './soundsticker.js';
 
 // ======================= الإعدادات =======================
-const VERSION = '7'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
+const VERSION = '8'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
 const BOT_NAME = process.env.BOT_NAME || 'ستيكر صوت';
 // الاسم الثابت اللي بيظهر تحت الستيكر في واتساب: «الاسم • اسم الباكج»
 // بيتكتب في texts.js، ومحدش يقدر يغيّره غير الأدمن بأمر /stickername
@@ -257,9 +257,10 @@ async function sendText(who, body, options) {
 }
 
 async function sendPoll(who, body, options) {
-  // السؤال القصير بيبقى هو التصويت نفسه، والطويل بيتبعت رسالة لوحده الأول
+  // الكلام بيبقى هو التصويت نفسه، فالرسالة والاختيارات بيبقوا رسالة واحدة.
+  // لو الكلام طويل أوي على التصويت (أكتر من 255 حرف)، بيتبعت لوحده الأول
   let name = noMarkdown(body);
-  if (name.length > 200 || name.split('\n').length > 3) {
+  if (name.length > 255) {
     await say(who.jid, body);
     name = B.pollQuestion;
   }
