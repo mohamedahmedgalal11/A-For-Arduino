@@ -30,7 +30,7 @@ import {
 } from './soundsticker.js';
 
 // ======================= الإعدادات =======================
-const VERSION = '6'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
+const VERSION = '7'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
 const BOT_NAME = process.env.BOT_NAME || 'ستيكر صوت';
 // الاسم الثابت اللي بيظهر تحت الستيكر في واتساب: «الاسم • اسم الباكج»
 // بيتكتب في texts.js، ومحدش يقدر يغيّره غير الأدمن بأمر /stickername
@@ -382,6 +382,7 @@ async function showWelcome(who) {
   const options = [
     { id: 'gal', title: B.gallery },
     { id: 'new', title: B.create },
+    { id: 'add', title: B.addStickers },
   ];
   if (who.admin) options.push({ id: 'adm', title: B.adminPanel });
   await menu(who, fill(T.welcome, { name: who.name, bot: BOT_NAME }), options);
@@ -593,6 +594,11 @@ async function act(who, id) {
     case 'adm': return who.admin ? adminAct(who, x, y, z) : showWelcome(who);
     case 'gal': return showGallery(who, Number(x) || 0);
     case 'new': return showCreate(who);
+    case 'add':
+      return menu(who, fill(T.addStickers, { max: MAX_BATCH }), [
+        { id: 'gal', title: B.gallery },
+        { id: 'home', title: B.home },
+      ], { step: 'create' });
     case 'pk': return showPack(who, x === 'all' ? 'all' : Number(x), Number(y) || 0);
     case 'go': return publish(who, Number(x));
     case 'gop': return showChoosePack(who, Number(x) || 0);
