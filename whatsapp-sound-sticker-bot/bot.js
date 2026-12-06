@@ -5,6 +5,7 @@ import makeWASocket, {
   Browsers,
   DisconnectReason,
   decryptPollVote,
+  downloadContentFromMessage,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
   generateWAMessageFromContent,
@@ -24,15 +25,16 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { join } from 'node:path';
 import { DB, MISC_ID, plain } from './db.js';
 import { ALL_PACKS, B, STICKER_LABEL, T, fill } from './texts.js';
-import { buildSoundSticker, checkFfmpeg, labelSticker, probe, sendSoundSticker } from './soundsticker.js';
+import {
+  buildSoundSticker, checkFfmpeg, importSound, labelSticker, probe, sendSoundSticker, soundOf, webpInfo,
+} from './soundsticker.js';
 
 // ======================= الإعدادات =======================
-const VERSION = '4'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
+const VERSION = '5'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
 const BOT_NAME = process.env.BOT_NAME || 'ستيكر صوت';
 // الاسم الثابت اللي بيظهر تحت الستيكر في واتساب: «الاسم • اسم الباكج»
 // بيتكتب في texts.js، ومحدش يقدر يغيّره غير الأدمن بأمر /stickername
 const stickerName = () => db.setting('label', STICKER_LABEL);
-const ADMIN_PAGE = 9; // كام ستيكر في كل صفحة في لوحة الأدمن
 const MAX_SECONDS = Math.min(10, Math.max(1, Number(process.env.MAX_SECONDS) || 6));
 const MAX_MB = Number(process.env.MAX_MB) || 64;
 const ADMINS = (process.env.ADMIN_NUMBERS || '').split(',').map((s) => s.replace(/\D/g, '')).filter(Boolean);
@@ -41,6 +43,8 @@ const DATA_DIR = process.env.DATA_DIR || './data';
 const AUTH_DIR = process.env.AUTH_DIR || './auth';
 const PAGE = 5; // كام ستيكر يتبعت في المرة الواحدة في المعرض
 const PER_LIST = 7; // كام اختيار في القائمة الواحدة (+ السابق والتالي والرجوع = 10)
+const MAX_BATCH = 20; // أقصى عدد فيديوهات أو ستيكرات تتبعت مرة واحدة قبل ما يختار الباكج
+const OFFLINE_HOURS = 24; // الرسايل اللي وصلت والبوت مقفول، بيرد عليها لما يشتغل لو عمرها أقل من كده
 
 const db = new DB(DATA_DIR);
 const TMP = join(DATA_DIR, 'tmp');
@@ -66,8 +70,7 @@ const buttonsMode = () => toMode(db.setting('buttons')) || toMode(process.env.BU
 
 // ======================= أدوات =======================
 const menus = new Map(); // jid -> { options: [{id, title}], step }
-const pendings = new Map(); // jid -> الفيديو اللي مستني يختارله باكج
-const busy = new Set();
+const pendings = new Map(); // jid -> { items } الفيديوهات والستيكرات اللي مستنية يختارلها باكج
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 let chain = Promise.resolve(); // تحويل فيديو واحد في المرة علشان الجهاز ما يتقلش
@@ -76,6 +79,29 @@ const enqueue = (fn) => {
   chain = p.catch(() => {});
   return p;
 };
+
+// رسايل كل شخص بتتنفّذ بالترتيب واحدة ورا التانية، فلو بعت كذا فيديو أو ستيكر مرة واحدة كلهم بيتاخدوا
+const queues = new Map(); // jid -> { tail, waiting, media }
+function inOrder(jid, isMedia, fn) {
+  const q = queues.get(jid) || { tail: Promise.resolve(), waiting: 0, media: 0 };
+  if (q.waiting >= 40) return; // حد بيبعت رسايل كتير أوي ورا بعض
+  q.waiting++;
+  if (isMedia) q.media++;
+  queues.set(jid, q);
+  q.tail = q.tail
+    .then(() => {
+      if (isMedia) q.media--;
+      return fn();
+    })
+    .catch((e) => console.error('❌ error:', e))
+    .finally(() => {
+      if (--q.waiting === 0 && queues.get(jid) === q) queues.delete(jid);
+    });
+}
+// لسه فيه فيديوهات أو ستيكرات تانية من نفس الشخص في السكة؟
+const moreMediaComing = (jid) => (queues.get(jid)?.media || 0) > 0;
+
+const sha256 = (buf) => createHash('sha256').update(buf).digest('base64');
 
 // آخر الرسايل اللي البوت بعتها، علشان لو موبايل حد طلب الرسالة تاني تتبعتله
 const sent = new Map();
@@ -169,9 +195,30 @@ function parseCaption(caption = '') {
 }
 
 function dropPending(jid) {
-  const p = pendings.get(jid);
-  if (p) rmSync(p.path, { force: true });
+  for (const it of pendings.get(jid)?.items || []) {
+    for (const f of [it.path, it.webp, it.ogg]) if (f) rmSync(f, { force: true });
+  }
   pendings.delete(jid);
+}
+
+function addPending(jid, item) {
+  // حاجات قديمة ما اختارلهاش باكج (من أكتر من 10 دقايق) ما تتنشرش مع الجديدة
+  if (Date.now() - (pendings.get(jid)?.at || 0) > 10 * 60 * 1000) dropPending(jid);
+  const p = pendings.get(jid) || { items: [] };
+  p.items.push(item);
+  p.at = Date.now();
+  pendings.set(jid, p);
+}
+const pendingCount = (jid) => pendings.get(jid)?.items.length || 0;
+
+// بعت أكتر من MAX_BATCH مرة واحدة: نقوله مرة واحدة بس
+async function tooMany(who) {
+  const p = pendings.get(who.jid);
+  if (p && !p.warned) {
+    p.warned = true;
+    await say(who.jid, fill(T.tooMany, { n: MAX_BATCH }));
+  }
+  return askPack(who);
 }
 
 // ======================= القوائم والأزرار =======================
@@ -349,7 +396,17 @@ async function showCreate(who) {
 
 async function showChoosePack(who, page = 0) {
   const items = db.packs().map((p) => ({ id: `go:${p.id}`, title: p.name }));
-  await menu(who, T.choosePack, paged(items, page, 'gop', [{ id: 'cancel', title: B.cancel }]));
+  const n = pendingCount(who.jid);
+  const body = n > 1 ? fill(T.choosePackMany, { n }) : T.choosePack;
+  await menu(who, body, paged(items, page, 'gop', [{ id: 'cancel', title: B.cancel }]));
+}
+
+// بعد ما الفيديو أو الستيكر يوصل: نسأله ينشره في أنهي باكج
+// (لو بعت كذا واحد ورا بعض بنسأله مرة واحدة بعد آخر واحد)
+async function askPack(who) {
+  if (!pendingCount(who.jid) || moreMediaComing(who.jid)) return;
+  if (!db.packs().length) return publish(who, MISC_ID);
+  await showChoosePack(who);
 }
 
 async function showGallery(who, page = 0) {
@@ -373,67 +430,110 @@ async function showPack(who, pid, offset = 0) {
   const page = all.slice(offset, offset + PAGE);
   const packName = pid === 'all' ? ALL_PACKS : db.packName(pid);
   if (offset === 0) await say(who.jid, fill(T.packHeader, { pack: packName, count: all.length }));
-  for (const s of page) {
-    try {
-      await deliver(who.jid, s);
-    } catch (e) {
-      console.error(`❌ ستيكر ${s.id} ما اتبعتش:`, e.message);
-    }
-    await sleep(700);
-  }
-  if (who.admin) await resolvePhones(page);
-  const lines = page.map((s) => {
-    let line = `🆔 *${s.id}*`;
-    if (pid === 'all') line += ` · ${db.packName(s.pack)}`;
-    if (who.admin) line += `\n    ${creatorLine(s)}`;
-    return line;
-  });
+  await sendStickers(who, page, { info: who.admin });
   if (who.admin) nav.unshift({ id: `adm:pick:${pid}:${offset}`, title: B.delPick });
   const left = all.length - offset - PAGE;
   if (left > 0) nav.unshift({ id: `pk:${pid}:${offset + PAGE}`, title: fill(B.more, { n: Math.min(PAGE, left) }) });
-  await menu(who, fill(T.packFooter, { list: lines.join('\n') }), nav);
+  await menu(who, left > 0 ? fill(T.moreLeft, { n: left }) : T.allShown, nav);
+}
+
+const stickerInfo = (s) =>
+  fill(T.stickerInfo, { n: db.num(s), pack: db.packName(s.pack), date: dateOf(s), creator: creatorLine(s) });
+
+// يبعت ستيكرات، وللأدمن: قبل كل ستيكر رقمه واسم ورقم اللي عمله
+async function sendStickers(who, list, { info = false } = {}) {
+  if (info) await resolvePhones(list);
+  for (const s of list) {
+    try {
+      if (info) await say(who.jid, stickerInfo(s));
+      await deliver(who.jid, s);
+    } catch (e) {
+      console.error(`❌ ستيكر ${db.num(s)} ما اتبعتش:`, e.message);
+    }
+    await sleep(700);
+  }
 }
 
 // يبعت ستيكر محفوظ
 async function deliver(jid, s) {
+  const webp = readFileSync(db.file(s.id, 'webp'));
+  const label = { name: stickerName(), publisher: db.packName(s.pack) };
+  const animated = s.animated !== false;
+  if (s.sound === false) {
+    // ستيكر من غير صوت (حد بعته للبوت كده)
+    keep(await sock.sendMessage(jid, { sticker: labelSticker(webp, null, label), isAnimated: animated }));
+    return;
+  }
   const ogg = readFileSync(db.file(s.id, 'ogg'));
-  const webp = labelSticker(readFileSync(db.file(s.id, 'webp')), ogg, {
-    name: stickerName(),
-    publisher: db.packName(s.pack),
-  });
   keep(await sendSoundSticker(sock, jid, {
-    webp,
+    webp: labelSticker(webp, ogg, label),
     ogg,
     seconds: s.seconds,
     waveform: s.waveform,
+    animated,
   }));
 }
 
 // ======================= النشر =======================
 async function publish(who, pid) {
   const pending = pendings.get(who.jid);
-  if (!pending) {
+  if (!pending?.items.length) {
     await say(who.jid, T.videoFirst);
     return showCreate(who);
   }
   pendings.delete(who.jid);
   menus.delete(who.jid);
-  await say(who.jid, T.working);
+  const { items } = pending;
+  await say(who.jid, items.length > 1 ? fill(T.workingMany, { n: items.length }) : T.working);
+  const done = [];
+  for (const item of items) {
+    const s = await addToGallery(who, pid, item);
+    if (s) done.push(s);
+  }
+  if (!done.length) return;
+  // اتنشروا في المعرض الأول، ودلوقتي بيوصلوا لصاحبهم
+  for (const s of done) {
+    try {
+      await deliver(who.jid, s);
+    } catch (e) {
+      console.error('❌ send failed:', e.message);
+      await say(who.jid, T.sendFailed);
+    }
+    if (done.length > 1) await sleep(700);
+  }
+  const pack = db.packName(pid);
+  let body;
+  if (done.length > 1) body = fill(T.publishedMany, { n: done.length, pack });
+  else body = fill(done[0].sound === false ? T.publishedSilent : T.published, { pack });
+  await menu(who, body, [
+    { id: 'gal', title: B.galleryShort },
+    { id: 'new', title: B.newSticker },
+  ]);
+}
+
+// يعمل الستيكر من الفيديو، أو ياخد الستيكر اللي اتبعت زي ما هو، وينشره في المعرض
+async function addToGallery(who, pid, item) {
   const id = db.nextStickerId();
   const outBase = join(db.files, String(id));
-  let sticker;
   try {
-    const built = await enqueue(() =>
-      buildSoundSticker(pending.path, {
-        start: pending.start,
-        duration: pending.duration,
-        outBase,
-        packName: stickerName(),
-        publisher: db.packName(pid),
-      }),
-    );
-    // يتنشر في المعرض الأول، وبعدها بس يوصل لصاحبه
-    sticker = db.addSticker({
+    let made;
+    if (item.kind === 'video') {
+      made = await enqueue(() =>
+        buildSoundSticker(item.path, {
+          start: item.start,
+          duration: item.duration,
+          outBase,
+          packName: stickerName(),
+          publisher: db.packName(pid),
+        }),
+      );
+    } else {
+      renameSync(item.webp, `${outBase}.webp`);
+      if (item.ogg) renameSync(item.ogg, `${outBase}.ogg`);
+      made = { seconds: item.seconds, waveform: item.waveform, sound: Boolean(item.ogg), animated: item.animated };
+    }
+    const silent = made.sound === false;
+    const s = db.addSticker({
       id,
       pack: pid,
       owner: who.owner,
@@ -441,39 +541,49 @@ async function publish(who, pid) {
       ownerNumber: who.number || null,
       ownerLid: who.lid || null,
       created: new Date().toISOString(),
-      seconds: built.seconds,
-      waveform: built.waveform,
+      seconds: made.seconds,
+      waveform: made.waveform,
+      soundSha: silent ? null : sha256(readFileSync(`${outBase}.ogg`)),
+      ...(silent && { sound: false }),
+      ...(made.animated === false && { animated: false }),
     });
-    console.log(`✅ ستيكر ${id} اتنشر في ${db.packName(pid)} من ${who.name}`);
+    console.log(`✅ ستيكر ${db.num(s)} اتنشر في ${db.packName(pid)} من ${who.name}`);
+    return s;
   } catch (e) {
     rmSync(`${outBase}.webp`, { force: true });
     rmSync(`${outBase}.ogg`, { force: true });
-    if (e.code === 'NO_AUDIO') return say(who.jid, T.noAudio);
-    if (e.code === 'NO_VIDEO') return say(who.jid, T.noVideo);
-    console.error('❌ build failed:', e.message);
-    return say(who.jid, T.failed);
+    if (e.code === 'NO_AUDIO') await say(who.jid, T.noAudio);
+    else if (e.code === 'NO_VIDEO') await say(who.jid, T.noVideo);
+    else {
+      console.error('❌ build failed:', e.message);
+      await say(who.jid, T.failed);
+    }
+    return null;
   } finally {
-    rmSync(pending.path, { force: true });
+    for (const f of [item.path, item.webp, item.ogg]) if (f) rmSync(f, { force: true });
   }
-  try {
-    await deliver(who.jid, sticker);
-  } catch (e) {
-    console.error('❌ send failed:', e.message);
-    await say(who.jid, T.sendFailed);
-  }
-  await menu(who, fill(T.published, { pack: db.packName(pid), id }), [
-    { id: 'gal', title: B.galleryShort },
-    { id: 'new', title: B.newSticker },
-    { id: `del:${id}`, title: B.delete },
-  ]);
 }
 
+// بصمة صوت الستيكر، علشان لو حد بعت ستيكر موجود في المعرض قبل كده نقوله
+function soundShaOf(s) {
+  if (s.soundSha === undefined && s.sound !== false) {
+    try {
+      s.soundSha = sha256(readFileSync(db.file(s.id, 'ogg')));
+    } catch {
+      s.soundSha = null;
+    }
+  }
+  return s.soundSha;
+}
+
+// المسح للأدمن بس: الناس ما يقدروش يمسحوا الستيكرات بعد ما تتنشر
 async function deleteSticker(who, id) {
+  if (!who.admin) return say(who.jid, T.noDelete);
   const s = db.get(id);
   if (!s) return say(who.jid, T.notFound);
-  if (!isOwner(s, who) && !who.admin) return say(who.jid, T.notYours);
+  const n = db.num(s);
   db.deleteSticker(s.id);
-  await say(who.jid, fill(T.deleted, { id: s.id }));
+  await say(who.jid, fill(T.deleted, { n }));
 }
 
 // كل زرار ليه id بيقول هو بيعمل إيه، فحتى الأزرار القديمة بتشتغل
@@ -520,7 +630,7 @@ const owners = () => new Set(db.stickers().map((s) => s.owner)).size;
 async function showAdmin(who) {
   await menu(who, fill(T.admPanel, { stickers: db.count(), people: owners(), packs: db.packs().length }), [
     { id: 'adm:list:0', title: B.admAll },
-    { id: 'adm:pick:list:0', title: B.admDelete },
+    { id: 'adm:pick:all:0', title: B.admDelete },
     { id: 'adm:wipe', title: B.admWipe },
     { id: 'adm:people', title: B.admPeople },
     { id: 'adm:packs', title: B.admPacks },
@@ -529,32 +639,30 @@ async function showAdmin(who) {
   ]);
 }
 
-// ليستة بكل الستيكرات: رقمه، الباكج، التاريخ، واسم ورقم اللي عمله
+// كل الستيكرات: كل ستيكر بيتبعت، وفوقه رقمه والباكج والتاريخ واسم ورقم اللي عمله
 async function showAllStickers(who, offset = 0) {
   const all = db.stickers();
   if (!all.length) return menu(who, T.admEmpty, [{ id: 'adm', title: B.admBack }, { id: 'home', title: B.home }]);
   if (offset >= all.length) offset = 0;
-  const page = all.slice(offset, offset + ADMIN_PAGE);
-  await resolvePhones(page);
-  const list = page
-    .map((s) => `🆔 *${s.id}* · ${db.packName(s.pack)} · ${dateOf(s)}\n    ${creatorLine(s)}`)
-    .join('\n\n');
+  const page = all.slice(offset, offset + PAGE);
+  if (offset === 0) await say(who.jid, fill(T.admList, { count: all.length }));
+  await sendStickers(who, page, { info: true });
+  const left = all.length - offset - PAGE;
   const options = [];
-  const left = all.length - offset - ADMIN_PAGE;
-  if (left > 0) options.push({ id: `adm:list:${offset + ADMIN_PAGE}`, title: fill(B.more, { n: Math.min(ADMIN_PAGE, left) }) });
-  options.push({ id: `adm:pick:list:${offset}`, title: B.delPick }, { id: 'adm', title: B.admBack });
-  const body = fill(T.admList, { from: offset + 1, to: offset + page.length, count: all.length, list });
-  await menu(who, body, options);
+  if (left > 0) options.push({ id: `adm:list:${offset + PAGE}`, title: fill(B.more, { n: Math.min(PAGE, left) }) });
+  options.push({ id: `adm:pick:all:${offset}`, title: B.delPick }, { id: 'adm', title: B.admBack });
+  await menu(who, left > 0 ? fill(T.moreLeft, { n: left }) : T.allShown, options);
 }
 
 // يختار ستيكر يمسحه (من الليستة، أو من الباكج اللي بيتفرج عليه)
 async function pickDelete(who, src, offset = 0) {
-  let list;
-  if (src === 'list') list = db.stickers().slice(offset, offset + ADMIN_PAGE);
-  else list = db.stickers(src === 'all' ? undefined : Number(src)).slice(offset, offset + PAGE);
-  if (!list.length) list = db.stickers().slice(0, ADMIN_PAGE);
-  if (!list.length) return menu(who, T.admEmpty, [{ id: 'adm', title: B.admBack }, { id: 'home', title: B.home }]);
-  const options = list.map((s) => ({ id: `adm:ask:${s.id}`, title: `🆔 ${s.id} · ${s.ownerName}`.slice(0, 60) }));
+  const all = db.stickers(src === 'all' || src === 'list' ? undefined : Number(src));
+  if (!all.length) return menu(who, T.admEmpty, [{ id: 'adm', title: B.admBack }, { id: 'home', title: B.home }]);
+  if (offset >= all.length) offset = 0;
+  const page = all.slice(offset, offset + PAGE);
+  const options = page.map((s) => ({ id: `adm:ask:${s.id}`, title: `🆔 ${db.num(s)} · ${s.ownerName}`.slice(0, 60) }));
+  const left = all.length - offset - PAGE;
+  if (left > 0) options.push({ id: `adm:pick:${src}:${offset + PAGE}`, title: fill(B.more, { n: Math.min(PAGE, left) }) });
   options.push({ id: 'adm', title: B.admBack });
   await menu(who, T.delPickQ, options);
 }
@@ -568,7 +676,7 @@ async function askDelete(who, id) {
   } catch (e) {
     console.error(`❌ ستيكر ${s.id} ما اتبعتش:`, e.message);
   }
-  await menu(who, fill(T.delAsk, { id: s.id, pack: db.packName(s.pack), creator: creatorLine(s) }), [
+  await menu(who, fill(T.delAsk, { n: db.num(s), pack: db.packName(s.pack), creator: creatorLine(s) }), [
     { id: `adm:yes:${s.id}`, title: B.yesDelete },
     { id: 'adm', title: B.no },
   ]);
@@ -696,38 +804,83 @@ async function adminCommand(who, text) {
 
 // ======================= استقبال الرسايل =======================
 async function onVideo(who, media) {
+  if (pendingCount(who.jid) >= MAX_BATCH) return tooMany(who);
   const size = Number(media.fileLength || 0);
-  if (size > MAX_MB * 1024 * 1024) return say(who.jid, fill(T.tooBig, { mb: MAX_MB }));
+  if (size > MAX_MB * 1024 * 1024) {
+    await say(who.jid, fill(T.tooBig, { mb: MAX_MB }));
+    return askPack(who);
+  }
   const buf = await downloadMediaMessage(media.msg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
   const path = join(TMP, `${randomUUID()}.video`);
   writeFileSync(path, buf);
   const info = await probe(path).catch(() => null);
   if (!info?.hasVideo || !info.hasAudio) {
     rmSync(path, { force: true });
-    return say(who.jid, info?.hasVideo ? T.noAudio : T.noVideo);
+    await say(who.jid, info?.hasVideo ? T.noAudio : T.noVideo);
+    return askPack(who);
   }
-  dropPending(who.jid);
-  pendings.set(who.jid, { path, ...parseCaption(media.caption || '') });
-  if (!db.packs().length) return publish(who, MISC_ID);
-  await showChoosePack(who);
+  addPending(who.jid, { kind: 'video', path, ...parseCaption(media.caption || '') });
+  await askPack(who);
+}
+
+// حد بعت ستيكر (بصوت أو من غير): بيتضاف للمعرض زي ما هو
+async function onSticker(who, msg, sticker) {
+  if (pendingCount(who.jid) >= MAX_BATCH) return tooMany(who);
+  if (sticker.isLottie || (sticker.mimetype && !sticker.mimetype.includes('webp'))) {
+    await say(who.jid, T.stickerUnsupported);
+    return askPack(who);
+  }
+  const audio = soundOf(sticker);
+  const base = join(TMP, randomUUID());
+  const item = { kind: 'sticker', webp: `${base}.webp` };
+  try {
+    const webp = await downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
+    item.animated = webpInfo(webp).animated; // وكمان بيتأكد إنه WebP فعلاً
+    writeFileSync(item.webp, webp);
+    if (audio) {
+      const sound = await downloadSound(audio);
+      const same = db.stickers().find((s) => soundShaOf(s) === sha256(sound));
+      if (same) {
+        rmSync(item.webp, { force: true });
+        await say(who.jid, fill(T.alreadyThere, { n: db.num(same), pack: db.packName(same.pack) }));
+        return askPack(who);
+      }
+      item.ogg = `${base}.ogg`;
+      Object.assign(item, await importSound(sound, item.ogg, {
+        mimetype: audio.mimetype,
+        seconds: audio.seconds,
+        waveform: audio.waveform,
+      }));
+    }
+  } catch (e) {
+    for (const f of [item.webp, item.ogg]) if (f) rmSync(f, { force: true });
+    console.error('❌ sticker failed:', e.message);
+    await say(who.jid, audio ? T.soundFailed : T.failed);
+    return askPack(who);
+  }
+  addPending(who.jid, item);
+  await askPack(who);
+}
+
+async function downloadSound(audio) {
+  const parts = [];
+  for await (const part of await downloadContentFromMessage(audio, 'audio')) parts.push(part);
+  return Buffer.concat(parts);
 }
 
 async function onText(who, raw) {
   const text = toAsciiDigits(raw).trim();
 
-  if (/^(امسح|مسح|احذف)\s*(كل\s*)?بياناتي$|^delete my data$/i.test(text)) {
-    dropPending(who.jid);
-    const mine = db.stickers().filter((s) => isOwner(s, who));
-    for (const s of mine) db.deleteSticker(s.id);
-    menus.delete(who.jid);
-    return say(who.jid, fill(T.dataDeleted, { n: mine.length }));
-  }
   const del = text.match(/^(?:امسح|مسح|احذف|delete)\s*#?\s*(\d+)$/i);
-  if (del) return deleteSticker(who, Number(del[1]));
+  if (del) {
+    if (!who.admin) return say(who.jid, T.noDelete);
+    const s = db.byNum(Number(del[1]));
+    return s ? askDelete(who, s.id) : say(who.jid, T.notFound);
+  }
   if (/^(ستيكراتي|my stickers)$/i.test(text)) {
     const mine = db.stickers().filter((s) => isOwner(s, who));
     if (!mine.length) return say(who.jid, T.myStickersEmpty);
-    const list = mine.map((s) => `🆔 *${s.id}* · ${db.packName(s.pack)}`).join('\n');
+    const list = mine.map((s) => `🆔 *${db.num(s)}* · ${db.packName(s.pack)}`).join('\n');
     return say(who.jid, fill(T.myStickers, { list }));
   }
   if (who.admin && text.startsWith('/')) return adminCommand(who, text);
@@ -756,9 +909,8 @@ async function onMessage(msg) {
   const IGNORED = ['messageContextInfo', 'senderKeyDistributionMessage', 'protocolMessage', 'reactionMessage', 'keepInChatMessage', 'pinInChatMessage'];
   if (!Object.keys(content).some((k) => !IGNORED.includes(k))) return;
   const who = await identify(msg);
-  const doc = content.documentMessage;
-  const video =
-    content.videoMessage || content.ptvMessage || (doc?.mimetype?.startsWith('video/') ? doc : null);
+  const video = videoOf(content);
+  const sticker = content.stickerMessage;
   let choice = tappedChoice(content);
   if (content.pollUpdateMessage) {
     const v = await votedChoice(msg, content.pollUpdateMessage);
@@ -766,13 +918,16 @@ async function onMessage(msg) {
     choice = v.known ? { id: v.id } : { id: null, unknownVote: true };
   }
   const text = content.conversation || content.extendedTextMessage?.text || choice?.title || '';
-  const what = video ? '[فيديو]' : choice?.id ? `[اختار ${choice.id}]` : choice?.unknownVote ? '[تصويت]' : text || '[رسالة]';
+  let what = text || '[رسالة]';
+  if (video) what = '[فيديو]';
+  else if (sticker) what = soundOf(sticker) ? '[ستيكر صوت]' : '[ستيكر]';
+  else if (choice?.id) what = `[اختار ${choice.id}]`;
+  else if (choice?.unknownVote) what = '[تصويت]';
   console.log(`📩 ${who.name} (${who.number ? '+' + who.number : 'lid ' + who.lid}): ${what}`);
 
-  if (busy.has(jid)) return say(jid, T.busy);
-  busy.add(jid);
   try {
     if (video) await onVideo(who, { msg, caption: video.caption, fileLength: video.fileLength });
+    else if (sticker) await onSticker(who, msg, sticker);
     else if (choice?.id) await act(who, choice.id);
     else if (choice?.unknownVote) {
       // مش عارفين اختار إيه: نبعتله نفس الاختيارات بالأرقام
@@ -786,9 +941,19 @@ async function onMessage(msg) {
   } catch (e) {
     console.error('❌ error:', e);
     await say(jid, T.failed).catch(() => {});
-  } finally {
-    busy.delete(jid);
   }
+}
+
+function videoOf(content) {
+  const doc = content.documentMessage;
+  return content.videoMessage || content.ptvMessage || (doc?.mimetype?.startsWith('video/') ? doc : null);
+}
+
+// رسالة وصلت والبوت مقفول (اللاب كان مقفول مثلاً): بنرد عليها لو مش قديمة أوي
+function isRecent(m) {
+  const t = m.messageTimestamp;
+  const sec = typeof t === 'object' && t?.toNumber ? t.toNumber() : Number(t);
+  return sec > 0 && Date.now() / 1000 - sec < OFFLINE_HOURS * 3600;
 }
 
 // ======================= الاتصال =======================
@@ -835,7 +1000,9 @@ async function start() {
     if (connection === 'close') {
       const code = lastDisconnect?.error?.output?.statusCode;
       if (code === DisconnectReason.loggedOut) {
-        console.log('🚪 الرقم اتفصل من الأجهزة المرتبطة. امسح فولدر auth وشغّل البوت تاني علشان تربطه من جديد.');
+        // تسجيل الدخول القديم ما بقاش ينفع: بنمسحه، والمرة الجاية البوت يطلّع QR جديد
+        rmSync(AUTH_DIR, { recursive: true, force: true });
+        console.log('🚪 الرقم اتفصل من الأجهزة المرتبطة. شغّل البوت تاني (start.bat) وامسح الـ QR علشان تربطه من جديد.');
         process.exit(1);
       }
       console.log(`🔄 الاتصال وقع (${code ?? 'unknown'})، بحاول تاني...`);
@@ -844,8 +1011,14 @@ async function start() {
   });
 
   sock.ev.on('messages.upsert', ({ messages, type }) => {
-    if (type !== 'notify') return;
-    for (const m of messages) onMessage(m).catch((e) => console.error('❌ error:', e));
+    for (const m of messages) {
+      // notify = رسالة جديدة، append = رسالة وصلت والبوت كان مقفول
+      if (type !== 'notify' && !(type === 'append' && isRecent(m))) continue;
+      const jid = m.key?.remoteJid;
+      if (!jid || m.key.fromMe || !m.message) continue;
+      const c = normalizeMessageContent(m.message) || {};
+      inOrder(jid, Boolean(videoOf(c) || c.stickerMessage), () => onMessage(m));
+    }
   });
 }
 
@@ -856,4 +1029,9 @@ try {
   process.exit(1);
 }
 console.log(`🎧 ${BOT_NAME} بيبدأ... نسخة ${VERSION} (الأدمن: ${ADMINS.length ? ADMINS.join(', ') : 'مفيش'})`);
+// علشان stop.bat يعرف يقفل البوت، وstart.bat ما يشغّلش اتنين مع بعض
+writeFileSync('bot.pid', String(process.pid));
+// غلطة في رسالة واحدة ما توقفش البوت كله
+process.on('unhandledRejection', (e) => console.error('❌ error:', e));
+process.on('uncaughtException', (e) => console.error('❌ error:', e));
 start();

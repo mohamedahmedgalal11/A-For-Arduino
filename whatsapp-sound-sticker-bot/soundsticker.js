@@ -11,7 +11,7 @@
 
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { readFile, stat, writeFile } from 'node:fs/promises';
+import { readFile, rm, stat, writeFile } from 'node:fs/promises';
 import {
   proto,
   prepareWAMessageMedia,
@@ -159,10 +159,39 @@ function exifPayload(meta) {
   return Buffer.concat([h, json]);
 }
 
+// A still WebP in the simple format has no VP8X header, and EXIF needs one.
+function makeVp8x(chunks) {
+  let w = 512;
+  let h = 512;
+  let flags = 0;
+  const vp8 = chunks.find((c) => c.id === 'VP8 ');
+  const vp8l = chunks.find((c) => c.id === 'VP8L');
+  if (vp8 && vp8.data.length >= 10) {
+    w = vp8.data.readUInt16LE(6) & 0x3fff;
+    h = vp8.data.readUInt16LE(8) & 0x3fff;
+  } else if (vp8l && vp8l.data.length >= 5) {
+    const bits = vp8l.data.readUInt32LE(1);
+    w = (bits & 0x3fff) + 1;
+    h = ((bits >>> 14) & 0x3fff) + 1;
+    flags |= 0x10; // may have alpha
+  }
+  const data = Buffer.alloc(10);
+  data[0] = flags;
+  data.writeUIntLE(w - 1, 4, 3);
+  data.writeUIntLE(h - 1, 7, 3);
+  return { id: 'VP8X', data };
+}
+
+export function webpInfo(webp) {
+  const chunks = webpChunks(webp);
+  const vp8x = chunks.find((c) => c.id === 'VP8X');
+  return { animated: chunks.some((c) => c.id === 'ANIM') || Boolean(vp8x && vp8x.data[0] & 0x02) };
+}
+
 export function addExif(webp, meta) {
   const chunks = webpChunks(webp).filter((c) => c.id !== 'EXIF');
-  const vp8x = chunks.find((c) => c.id === 'VP8X');
-  if (!vp8x) throw new Error('expected an extended (animated) WebP');
+  let vp8x = chunks.find((c) => c.id === 'VP8X');
+  if (!vp8x) chunks.unshift((vp8x = makeVp8x(chunks)));
   const data = Buffer.from(vp8x.data);
   data[0] |= 0x08; // EXIF present
   vp8x.data = data;
@@ -184,13 +213,14 @@ export function addExif(webp, meta) {
  */
 export function labelSticker(webp, ogg, { name, publisher }) {
   const id = createHash('sha256').update(`${name}|${publisher}`).digest('hex');
-  return addExif(webp, {
+  const meta = {
     'sticker-pack-id': `${id.slice(0, 8)}-${id.slice(8, 12)}-${id.slice(12, 16)}-${id.slice(16, 20)}-${id.slice(20, 32)}`,
     'sticker-pack-name': name,
     'sticker-pack-publisher': publisher,
-    emojis: ['🔊'],
-    'sound-sha256': createHash('sha256').update(ogg).digest('base64'),
-  });
+    emojis: [ogg ? '🔊' : '🙂'],
+  };
+  if (ogg) meta['sound-sha256'] = createHash('sha256').update(ogg).digest('base64');
+  return addExif(webp, meta);
 }
 
 export function readExif(webp) {
@@ -235,6 +265,29 @@ export async function buildSoundSticker(input, { start = 0, duration, outBase, p
   return { seconds: Math.max(1, Math.round(dur)), waveform: (await waveform(oggPath)).toString('base64') };
 }
 
+/**
+ * The sound of a sticker someone sent: keep it if it's already Ogg/Opus that WhatsApp
+ * takes, otherwise convert it. Writes `oggPath` and returns { seconds, waveform }.
+ */
+export async function importSound(input, oggPath, { mimetype = '', seconds, waveform: wave } = {}) {
+  if (/ogg/i.test(mimetype) && /opus/i.test(mimetype) && input.length <= MAX_OGG_BYTES) {
+    await writeFile(oggPath, input);
+  } else {
+    const tmp = `${oggPath}.in`;
+    await writeFile(tmp, input);
+    try {
+      const info = await probe(tmp);
+      if (!info.hasAudio) throw Object.assign(new Error('NO_AUDIO'), { code: 'NO_AUDIO' });
+      await makeOgg(tmp, 0, Math.min(info.duration || 30, 30), oggPath);
+    } finally {
+      await rm(tmp, { force: true });
+    }
+  }
+  const secs = Number(seconds) || Math.max(1, Math.round((await probe(oggPath)).duration));
+  const bars = wave?.length ? Buffer.from(wave) : await waveform(oggPath);
+  return { seconds: secs, waveform: bars.toString('base64') };
+}
+
 // ---------------------------------------------------------------- protobuf patch
 
 // sticker fileSha256 (base64) -> { audio, at }. Entries are kept for an hour so a
@@ -255,10 +308,91 @@ function varint(n) {
 }
 const field = (no, bytes) => Buffer.concat([varint((no << 3) | 2), varint(bytes.length), bytes]);
 
+// Incoming sound stickers: Baileys doesn't know field 134 and would drop it, so the
+// message would look empty. We read it ourselves: the sticker becomes a normal
+// message.stickerMessage, and its sound is kept by the sticker's hash (see soundOf).
+const heard = new Map(); // sticker fileSha256 (base64) -> { audio, at }
+const TAG_134 = Buffer.from([0xb2, 0x08]);
+
+function readVarint(buf, pos) {
+  let n = 0;
+  let mul = 1;
+  let b;
+  do {
+    b = buf[pos++];
+    n += (b & 0x7f) * mul;
+    mul *= 128;
+  } while (b & 0x80 && pos < buf.length);
+  return [n, pos];
+}
+
+/** the length-delimited fields of one protobuf message: [{ no, bytes }] */
+function fieldsOf(buf) {
+  const out = [];
+  let pos = 0;
+  while (pos < buf.length) {
+    let tag;
+    [tag, pos] = readVarint(buf, pos);
+    const no = Math.floor(tag / 8);
+    const type = tag & 7;
+    if (type === 0) [, pos] = readVarint(buf, pos);
+    else if (type === 1) pos += 8;
+    else if (type === 5) pos += 4;
+    else if (type === 2) {
+      let len;
+      [len, pos] = readVarint(buf, pos);
+      out.push({ no, bytes: buf.subarray(pos, pos + len) });
+      pos += len;
+    } else break;
+  }
+  return out;
+}
+
+function readSoundSticker(bytes, message) {
+  const buf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (!message.stickerMessage && !buf.includes(TAG_134)) return;
+  const top = fieldsOf(buf);
+  let stickerBytes = message.stickerMessage ? top.find((f) => f.no === 26)?.bytes : null;
+  if (!message.stickerMessage) {
+    const wrapper = top.find((f) => f.no === 134);
+    const inner = wrapper && fieldsOf(wrapper.bytes).find((f) => f.no === 1);
+    stickerBytes = inner && fieldsOf(inner.bytes).find((f) => f.no === 26)?.bytes;
+    if (!stickerBytes) return;
+    message.stickerMessage = proto.Message.StickerMessage.decode(stickerBytes);
+  }
+  const audioBytes = stickerBytes && fieldsOf(stickerBytes).find((f) => f.no === 26)?.bytes;
+  const sha = message.stickerMessage?.fileSha256;
+  if (!audioBytes || !sha?.length) return;
+  const now = Date.now();
+  for (const [k, v] of heard) if (now - v.at > KEEP_MS || heard.size > 300) heard.delete(k);
+  heard.set(Buffer.from(sha).toString('base64'), { audio: proto.Message.AudioMessage.decode(audioBytes), at: now });
+}
+
+/** The sound of a sticker that was sent to us (an AudioMessage), or null for a normal sticker. */
+export function soundOf(stickerMessage) {
+  const sha = stickerMessage?.fileSha256;
+  return (sha?.length && heard.get(Buffer.from(sha).toString('base64'))?.audio) || null;
+}
+
 let patched = false;
-function installPatch() {
+export function installPatch() {
   if (patched) return;
   patched = true;
+  const originalDecode = proto.Message.decode;
+  proto.Message.decode = function decode(r, l, e) {
+    let bytes = null;
+    if (r instanceof Uint8Array) bytes = r;
+    else if (r?.buf instanceof Uint8Array && l !== undefined) bytes = r.buf.subarray(r.pos, r.pos + l);
+    const message = originalDecode.call(this, r, l, e);
+    if (bytes) {
+      try {
+        readSoundSticker(bytes, message);
+      } catch {
+        // not a sound sticker we understand: leave the message as Baileys read it
+      }
+    }
+    return message;
+  };
   const original = proto.Message.encode;
   proto.Message.encode = function encode(message, writer) {
     const sticker = message?.stickerMessage;
@@ -276,11 +410,11 @@ function installPatch() {
 }
 
 /** Upload the two files and send them to `jid` as one sound sticker. Returns the sent message. */
-export async function sendSoundSticker(sock, jid, { webp, ogg, seconds, waveform: wave }) {
+export async function sendSoundSticker(sock, jid, { webp, ogg, seconds, waveform: wave, animated = true }) {
   installPatch();
   const up = { upload: sock.waUploadToServer };
   const [s, a] = await Promise.all([
-    prepareWAMessageMedia({ sticker: webp, isAnimated: true }, up),
+    prepareWAMessageMedia({ sticker: webp, isAnimated: animated }, up),
     prepareWAMessageMedia({ audio: ogg, mimetype: AUDIO_MIME, ptt: false, seconds }, up),
   ]);
   const sticker = s.stickerMessage;
@@ -291,7 +425,7 @@ export async function sendSoundSticker(sock, jid, { webp, ogg, seconds, waveform
   Object.assign(sticker, {
     width: STICKER_SIZE,
     height: STICKER_SIZE,
-    isAnimated: true,
+    isAnimated: animated,
     stickerSentTs: Date.now(),
     isAvatar: false,
     isAiSticker: false,
@@ -315,5 +449,7 @@ export async function sendSoundSticker(sock, jid, { webp, ogg, seconds, waveform
   return msg;
 }
 
+installPatch();
+
 // exported for tests
-export const _internal = { pending, installPatch };
+export const _internal = { pending, heard, installPatch, fieldsOf };

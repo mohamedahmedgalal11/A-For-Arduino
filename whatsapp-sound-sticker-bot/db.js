@@ -86,6 +86,10 @@ export class DB {
     return [...list].reverse();
   }
   get(id) { return this.data.stickers.find((s) => s.id === id); }
+  // الرقم اللي بيظهر للناس هو ترتيب الستيكر (1، 2، 3...)، مش رقمه الداخلي:
+  // فلو اتمسح ستيكر، اللي بعده بياخد مكانه ومفيش أرقام بتفضل فاضية
+  num(s) { return this.data.stickers.findIndex((x) => x.id === s.id) + 1; }
+  byNum(n) { return this.data.stickers[n - 1]; }
   nextStickerId() { return this.data.nextSticker++; }
   addSticker(s) { this.data.stickers.push(s); this.save(); return s; }
   file(id, ext) { return join(this.files, `${id}.${ext}`); }

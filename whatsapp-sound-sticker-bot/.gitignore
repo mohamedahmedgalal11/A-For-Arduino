@@ -3,3 +3,6 @@ auth/
 data/
 qr.png
 .env
+bot.pid
+bot.log
+bot.old.log
