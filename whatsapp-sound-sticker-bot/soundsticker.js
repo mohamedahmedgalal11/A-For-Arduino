@@ -368,18 +368,6 @@ function readSoundSticker(bytes, message) {
   heard.set(Buffer.from(sha).toString('base64'), { audio: proto.Message.AudioMessage.decode(audioBytes), at: now });
 }
 
-// Incoming sticker packs: keep the raw bytes, so we can read fields Baileys 7.0.1 doesn't know
-// (like the sound of each sticker, StickerPackMessage.Sticker field 8).
-const rawPacks = new WeakMap();
-const TAG_86 = Buffer.from([0xb2, 0x05]); // field 86, length-delimited
-function keepRawPack(buf, message) {
-  if (!message.stickerPackMessage || !buf.includes(TAG_86)) return;
-  const f = fieldsOf(buf).find((x) => x.no === 86);
-  if (f) rawPacks.set(message.stickerPackMessage, Buffer.from(f.bytes));
-}
-/** Raw bytes of a received StickerPackMessage (or null). */
-export const rawPackOf = (stickerPackMessage) => rawPacks.get(stickerPackMessage) || null;
-
 /** The sound of a sticker that was sent to us (an AudioMessage), or null for a normal sticker. */
 export function soundOf(stickerMessage) {
   const sha = stickerMessage?.fileSha256;
@@ -398,8 +386,6 @@ export function installPatch() {
     const message = originalDecode.call(this, r, l, e);
     if (bytes) {
       try {
-        const buf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-        keepRawPack(buf, message);
         readSoundSticker(bytes, message);
       } catch {
         // not a sound sticker we understand: leave the message as Baileys read it
@@ -466,5 +452,4 @@ export async function sendSoundSticker(sock, jid, { webp, ogg, seconds, waveform
 installPatch();
 
 // exported for tests
-export { fieldsOf };
 export const _internal = { pending, heard, installPatch, fieldsOf };
