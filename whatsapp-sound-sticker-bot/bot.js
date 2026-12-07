@@ -31,7 +31,7 @@ import {
 import { PACK_MAX, STICKER_MAX_BYTES, makeStickerPack, packSupported, sendStickerPack } from './stickerpack.js';
 
 // ======================= الإعدادات =======================
-const VERSION = '9'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
+const VERSION = '10'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
 const BOT_NAME = process.env.BOT_NAME || 'ستيكر صوت';
 // الاسم الثابت اللي بيظهر تحت الستيكر في واتساب: «الاسم • اسم الباكج»
 // بيتكتب في texts.js، ومحدش يقدر يغيّره غير الأدمن بأمر /stickername
@@ -72,7 +72,7 @@ const toMode = (m) => {
 const buttonsMode = () => toMode(db.setting('buttons')) || toMode(process.env.BUTTONS) || 'poll';
 
 // ======================= أدوات =======================
-const menus = new Map(); // jid -> { options: [{id, title}], step }
+const menus = new Map(); // jid -> { options: [{id, title}] }
 const pendings = new Map(); // jid -> { items } الفيديوهات والستيكرات اللي مستنية يختارلها باكج
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -114,7 +114,11 @@ function keep(m) {
   if (sent.size > 1000) sent.delete(sent.keys().next().value);
 }
 
-const say = async (jid, text) => keep(await sock.sendMessage(jid, { text }));
+const say = async (jid, text) => {
+  const m = await sock.sendMessage(jid, { text });
+  keep(m);
+  return m;
+};
 
 function toAsciiDigits(s) {
   return s.replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/[۰-۹]/g, (d) => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d));
@@ -258,7 +262,7 @@ const noMarkdown = (t) => t.replace(/[*_~]/g, '');
 
 async function sendText(who, body, options) {
   const lines = options.map((o, i) => `*${i + 1}.* ${o.title}${o.desc ? ` (${o.desc})` : ''}`);
-  await say(who.jid, `${body ? `${body}\n\n` : ''}${lines.join('\n')}\n\n🔢 ابعت رقم الاختيار`);
+  return say(who.jid, `${body ? `${body}\n\n` : ''}${lines.join('\n')}\n\n🔢 ابعت رقم الاختيار`);
 }
 
 async function sendPoll(who, body, options) {
@@ -275,6 +279,7 @@ async function sendPoll(who, body, options) {
   keep(m);
   const secret = m?.message?.messageContextInfo?.messageSecret;
   if (secret) savePoll(m.key.id, secret, options.map((o) => [o.id, optionLabel(o)]));
+  return m;
 }
 
 async function sendList(who, body, options) {
@@ -289,6 +294,7 @@ async function sendList(who, body, options) {
   const m = generateWAMessageFromContent(who.jid, content, { userJid: sock.user?.id });
   await sock.relayMessage(who.jid, m.message, { messageId: m.key.id, additionalNodes: [LIST_NODE] });
   keep(m);
+  return m;
 }
 
 async function sendButtons(who, body, options) {
@@ -307,18 +313,43 @@ async function sendButtons(who, body, options) {
   const m = generateWAMessageFromContent(who.jid, content, { userJid: sock.user?.id });
   await sock.relayMessage(who.jid, m.message, { messageId: m.key.id, additionalNodes: [BIZ_NODE, BOT_NODE] });
   keep(m);
+  return m;
 }
 
 /**
  * يبعت رسالة ومعاها اختيارات بالشكل اللي الأدمن مختاره (تصويت، أزرار، قائمة، أرقام).
  * options: [{ id, title, desc? }]
  */
-async function menu(who, body, options, { step, mode = buttonsMode() } = {}) {
-  menus.set(who.jid, { options, step });
-  if (mode === 'poll') return sendPoll(who, body, options);
-  if (mode === 'list') return sendList(who, body, options);
-  if (mode === 'buttons') return options.length <= 3 ? sendButtons(who, body, options) : sendList(who, body, options);
-  return sendText(who, body, options);
+async function menu(who, body, options, { mode = buttonsMode() } = {}) {
+  await clearMenu(who.jid);
+  menus.set(who.jid, { options });
+  let m;
+  if (mode === 'poll') m = await sendPoll(who, body, options);
+  else if (mode === 'list') m = await sendList(who, body, options);
+  else if (mode === 'buttons') m = options.length <= 3 ? await sendButtons(who, body, options) : await sendList(who, body, options);
+  else m = await sendText(who, body, options);
+  if (m?.key?.id) menuMsgs.set(who.jid, m.key);
+}
+
+// الاختيارات القديمة بتتمسح أول ما حد يختار أو يجيله اختيارات جديدة،
+// فمفيش غير آخر اختيارات بس في الشات (الأدمن يقدر يقفلها بـ /clean off)
+const menuMsgs = new Map(); // jid -> key بتاع آخر رسالة فيها اختيارات
+const cleanOn = () => db.setting('cleanMenus', true);
+async function clearMenu(jid) {
+  const key = menuMsgs.get(jid);
+  menuMsgs.delete(jid);
+  if (!key || !cleanOn()) return;
+  try {
+    await sock.sendMessage(jid, { delete: { ...key, remoteJid: jid, fromMe: true } });
+  } catch (e) {
+    console.error('⚠️ ما قدرتش أمسح الاختيارات القديمة:', e.message);
+  }
+}
+// رسالة بتطلب منه يبعت حاجة (فيديو أو ستيكرات): من غير اختيارات تحتها
+async function ask(who, body) {
+  await clearMenu(who.jid);
+  menus.delete(who.jid);
+  await say(who.jid, body);
 }
 
 // قائمة طويلة مقسومة صفحات: items + السابق/التالي + extra
@@ -391,14 +422,12 @@ async function showWelcome(who) {
     { id: 'add', title: B.addStickers },
   ];
   if (who.admin) options.push({ id: 'adm', title: B.adminPanel });
+  options.push({ id: 'end', title: B.finish });
   await menu(who, fill(T.welcome, { name: who.name, bot: BOT_NAME }), options);
 }
 
 async function showCreate(who) {
-  await menu(who, fill(T.create, { max: MAX_SECONDS }), [
-    { id: 'gal', title: B.gallery },
-    { id: 'home', title: B.home },
-  ], { step: 'create' });
+  await ask(who, fill(T.create, { max: MAX_SECONDS }));
 }
 
 async function showChoosePack(who, page = 0) {
@@ -435,23 +464,22 @@ async function showGallery(who, page = 0) {
     { id: 'pk:all:0', title: ALL_PACKS, desc: count(db.count()) },
     ...db.menuPacks().map((p) => ({ id: `pk:${p.id}:0`, title: p.name, desc: count(db.count(p.id)) })),
   ];
-  await menu(who, T.gallery, paged(items, page, 'gal', [{ id: 'home', title: B.home }]));
+  await menu(who, T.gallery, paged(items, page, 'gal', [{ id: 'home', title: B.home }, { id: 'end', title: B.finish }]));
 }
 
-// one = ستيكر ستيكر بالصوت. من غيرها: الباكج بيتبعت باكدج واحد يتضاف مرة واحدة
-async function showPack(who, pid, offset = 0, one = false) {
+// أول ما يفتح الباكج: الباكج كله باكدج واحد (يضيفهم مرة واحدة)، وتحته الستيكرات بالصوت.
+// skipPack = من غير الباكدج (زرار «كمان» أو اختيارات قديمة)
+async function showPack(who, pid, offset = 0, skipPack = false) {
   const all = db.stickers(pid === 'all' ? undefined : pid);
-  const nav = [{ id: 'gal', title: B.back }, { id: 'home', title: B.home }];
+  const nav = [{ id: 'gal', title: B.back }, { id: 'home', title: B.home }, { id: 'end', title: B.finish }];
   if (!all.length) return menu(who, T.packEmpty, nav);
   if (offset >= all.length) offset = 0;
-  if (!one && offset === 0 && packsOn() && (await sendAsPack(who, pid, all))) {
-    const options = [{ id: `pk1:${pid}:0`, title: B.oneByOne }, ...nav];
-    return menu(who, all.length > PACK_MAX ? fill(T.packSentMany, { n: Math.ceil(all.length / PACK_MAX) }) : T.packSent, options);
-  }
+  await clearMenu(who.jid);
 
   const page = all.slice(offset, offset + PAGE);
   const packName = pid === 'all' ? ALL_PACKS : db.packName(pid);
-  if (offset === 0) await say(who.jid, fill(T.packHeader, { pack: packName, count: all.length }));
+  const packs = !skipPack && offset === 0 && packsOn() ? await sendAsPack(who, pid, all) : 0;
+  if (offset === 0) await say(who.jid, fill(packs ? T.packSent : T.packHeader, { pack: packName, count: all.length, what: packs > 1 ? T.thePacks : T.thePack }));
   await sendStickers(who, page, { info: who.admin });
   if (who.admin) nav.unshift({ id: `adm:pick:${pid}:${offset}`, title: B.delPick });
   const left = all.length - offset - PAGE;
@@ -481,7 +509,7 @@ async function packFor(pid, list, part, parts) {
   return pack;
 }
 
-// بيرجّع true لو الباكدج اتبعت، ولو حصلت مشكلة بيرجّع false فبيتبعتوا واحد واحد زي الأول
+// بيرجّع عدد الباكدجات اللي اتبعتت، ولو حصلت مشكلة بيرجّع 0 فبيتبعتوا واحد واحد بس
 async function sendAsPack(who, pid, all) {
   const parts = Math.ceil(all.length / PACK_MAX);
   try {
@@ -490,10 +518,10 @@ async function sendAsPack(who, pid, all) {
       keep(await sendStickerPack(sock, who.jid, pack));
     }
     console.log(`📦 باكدج ${pid === 'all' ? ALL_PACKS : db.packName(pid)} (${all.length}) اتبعت لـ ${who.name}`);
-    return true;
+    return parts;
   } catch (e) {
     console.error('❌ الباكدج ما اتبعتش، هيتبعتوا واحد واحد:', e.message);
-    return false;
+    return 0;
   }
 }
 
@@ -575,6 +603,7 @@ async function publish(who, pid) {
   await menu(who, body, [
     { id: 'gal', title: B.galleryShort },
     { id: 'new', title: B.newSticker },
+    { id: 'end', title: B.finish },
   ]);
 }
 
@@ -656,15 +685,16 @@ async function deleteSticker(who, id) {
 // كل زرار ليه id بيقول هو بيعمل إيه، فحتى الأزرار القديمة بتشتغل
 async function act(who, id) {
   const [a, x, y, z] = String(id).split(':');
+  if (a !== 'test' && a !== 'skip') await clearMenu(who.jid); // اختار، فالاختيارات دي خلصت
   switch (a) {
     case 'adm': return who.admin ? adminAct(who, x, y, z) : showWelcome(who);
     case 'gal': return showGallery(who, Number(x) || 0);
     case 'new': return showCreate(who);
-    case 'add':
-      return menu(who, fill(T.addStickers, { max: MAX_BATCH }), [
-        { id: 'gal', title: B.gallery },
-        { id: 'home', title: B.home },
-      ], { step: 'create' });
+    case 'add': return ask(who, fill(T.addStickers, { max: MAX_BATCH }));
+    case 'end':
+      await clearMenu(who.jid);
+      menus.delete(who.jid);
+      return say(who.jid, T.bye);
     case 'pk': return showPack(who, x === 'all' ? 'all' : Number(x), Number(y) || 0);
     case 'pk1': return showPack(who, x === 'all' ? 'all' : Number(x), Number(y) || 0, true);
     case 'go': return publish(who, Number(x));
@@ -841,6 +871,11 @@ async function adminCommand(who, text) {
       const list = db.menuPacks().map((p) => `• ${p.name} (${db.count(p.id)})`).join('\n');
       return say(who.jid, `📦 *الباكجات:*\n${list}\n\nكل الستيكرات: ${db.count()}`);
     }
+    case '/clean': {
+      const on = { on: true, off: false }[arg.toLowerCase()];
+      if (on !== undefined) db.setSetting('cleanMenus', on);
+      return say(who.jid, cleanOn() ? T.cleanOn : T.cleanOff);
+    }
     case '/stickerpack': {
       const on = { on: true, off: false }[arg.toLowerCase()];
       if (on !== undefined) db.setSetting('stickerPacks', on);
@@ -884,6 +919,7 @@ async function adminCommand(who, text) {
           '/buttons ← شكل الاختيارات (تصويت، أزرار، قائمة، أرقام)\n' +
           '/stickername الاسم ← اللي بيظهر تحت الستيكر\n' +
           '/stickerpack on أو off ← المعرض يبعت الباكج باكدج واحد ولا ستيكر ستيكر\n' +
+          '/clean on أو off ← الاختيارات القديمة تتمسح ولا تفضل\n' +
           'امسح رقم ← تمسح أي ستيكر',
       );
   }
@@ -982,7 +1018,7 @@ async function onText(who, raw) {
     const more = options.find((o) => o.title.startsWith('➕'));
     if (more) return act(who, more.id);
   }
-  if (current?.step === 'create') return showCreate(who);
+  if (/^(انهاء|إنهاء|خلاص|شكرا|شكراً|باي|bye)$/i.test(text)) return act(who, 'end');
   return showWelcome(who);
 }
 
