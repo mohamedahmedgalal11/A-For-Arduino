@@ -37,7 +37,7 @@ npm.cmd install
 copy .env.example .env
 notepad .env
 ```
-اكتب **رقمك انت** في `ADMIN_NUMBERS`، احفظ بـ Ctrl+S، واقفل Notepad.
+اكتب **رقمك انت** في `ADMIN_NUMBERS` (ينفع `01012345678` بالصفر أو `201012345678` بالكود الدولي)، احفظ بـ Ctrl+S، واقفل Notepad.
 
 ### 4. شغّل البوت واربط رقمه
 ```powershell

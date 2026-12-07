@@ -30,7 +30,7 @@ import {
 } from './soundsticker.js';
 
 // ======================= الإعدادات =======================
-const VERSION = '19.3'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
+const VERSION = '19.4'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
 const BOT_NAME = process.env.BOT_NAME || 'ستيكر صوت';
 // الاسم الثابت اللي بيظهر تحت الستيكر في واتساب: «الاسم • اسم الباكج»
 // بيتكتب في texts.js، ومحدش يقدر يغيّره غير الأدمن بأمر /stickername
@@ -39,7 +39,16 @@ const stickerName = () => db.setting('label', STICKER_LABEL);
 const MAX_SECONDS = Math.min(60, Math.max(1, Number(process.env.STICKER_SECONDS) || 60));
 const MAX_VIDEOS = 10; // أقصى عدد فيديوهات تتبعت مرة واحدة
 const MAX_MB = Number(process.env.MAX_MB) || 64;
-const ADMINS = (process.env.ADMIN_NUMBERS || '').split(',').map((s) => s.replace(/\D/g, '')).filter(Boolean);
+// رقم الأدمن ممكن يتكتب بأي شكل: 01012345678 (محلي بصفر) أو +20 101 234 5678 أو 0020101... أو lid
+function normalizeAdmin(raw) {
+  let d = String(raw).replace(/\D/g, '');
+  if (d.startsWith('00')) d = d.slice(2);
+  else if (/^0\d{9,10}$/.test(d)) d = `20${d.slice(1)}`; // رقم مصري محلي بصفر في الأول
+  return d;
+}
+const ADMINS = (process.env.ADMIN_NUMBERS || '').split(/[,،;\s]+/).map(normalizeAdmin).filter(Boolean);
+// نفس الرقم حتى لو واحد فيهم من غير كود الدولة (بنقارن آخر 9 أرقام)
+const samePhone = (a, b) => Boolean(a && b && (a === b || (a.length >= 9 && b.length >= 9 && a.slice(-9) === b.slice(-9))));
 const PAIR_NUMBER = (process.env.PAIR_NUMBER || '').replace(/\D/g, '');
 const DATA_DIR = process.env.DATA_DIR || './data';
 const AUTH_DIR = process.env.AUTH_DIR || './auth';
@@ -160,7 +169,7 @@ async function identify(msg) {
     lid,
     owner: number || `lid:${lid}`,
     name: (msg.pushName || '').trim() || 'صديقي',
-    admin: ADMINS.includes(number) || ADMINS.includes(lid),
+    admin: ADMINS.some((a) => a === lid || samePhone(a, number)),
   };
 }
 
