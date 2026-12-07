@@ -5,6 +5,8 @@
 //   - zip فيه الستيكرات (كل واحد اسمه sha256 بتاعه) + أيقونة الباكدج
 //   - تشفير ورفع الـ zip كنوع 'sticker-pack' (ومعاه صورة صغيرة 'thumbnail-sticker-pack' بنفس المفتاح)
 //   - mediatype="sticker_pack" في الرسالة نفسها (ده بيضيفه patch-baileys.js)
+//   - الصوت: كل ستيكر في الباكدج ليه audio (حقل 8 في StickerPackMessage.Sticker في نسخ واتساب الجديدة)
+//     بيشاور على ملف ogg جوه نفس الـ zip. Baileys 7.0.1 ما يعرفش الحقل ده، فبنكتبه بإيدينا (تحت).
 // الطريقة دي ماشية على اللي اتعمل في Baileys PR #1561، ولسه مش جزء رسمي من المكتبة.
 import {
   MEDIA_HKDF_KEY_MAPPING,
@@ -129,43 +131,114 @@ async function sharp() {
   return sharpLib;
 }
 
-async function coverImages(webp) {
+async function coverImages(webp, trayType = 'webp') {
   const s = await sharp();
-  if (!s) return { tray: webp, thumb: null };
+  if (!s) return { tray: webp, thumb: null, trayExt: 'webp' };
   try {
     const frame = s(webp, { pages: 1 }); // أول فريم بس لو الستيكر متحرك
-    const tray = await frame.clone().resize(96, 96, { fit: 'contain', background: '#0000' }).webp().toBuffer();
+    const small = frame.clone().resize(96, 96, { fit: 'contain', background: '#0000' });
+    const tray = trayType === 'png' ? await small.png().toBuffer() : trayType === 'raw' ? webp : await small.webp().toBuffer();
     const thumb = await frame
       .clone()
       .resize(THUMB, THUMB, { fit: 'contain', background: '#ffffff' })
       .flatten({ background: '#ffffff' })
       .jpeg({ quality: 80 })
       .toBuffer();
-    return { tray, thumb };
+    return { tray, thumb, trayExt: trayType === 'png' ? 'png' : 'webp' };
   } catch {
-    return { tray: webp, thumb: null };
+    return { tray: webp, thumb: null, trayExt: 'webp' };
   }
 }
 
-const fileNameOf = (webp) => `${createHash('sha256').update(webp).digest('base64').replace(/\//g, '-')}.webp`;
+const fileNameOf = (buf, ext = 'webp') => `${createHash('sha256').update(buf).digest('base64').replace(/\//g, '-')}.${ext}`;
+export const AUDIO_MIME = 'audio/ogg; codecs=opus';
+
+// ------------------------------------------------------------------ صوت الستيكر جوه الباكدج
+// Sticker.audio = حقل 8: { fileName: 1, fileSha256: 2, mimetype: 3, waveform: 4 }
+const soundOfFile = new Map(); // اسم ملف الستيكر في الـ zip -> بيانات الصوت بتاعه
+let audioPatched = false;
+function varint(n) {
+  const out = [];
+  while (n > 127) { out.push((n & 0x7f) | 0x80); n = Math.floor(n / 128); }
+  out.push(n);
+  return Buffer.from(out);
+}
+const field = (no, bytes) => Buffer.concat([varint((no << 3) | 2), varint(bytes.length), bytes]);
+function installAudioField() {
+  if (audioPatched) return;
+  audioPatched = true;
+  const S = proto.Message.StickerPackMessage.Sticker;
+  if ('audio' in S.prototype) return; // نسخة Baileys جديدة بتعرفه لوحدها
+  const encode = S.encode;
+  S.encode = function (m, w) {
+    const writer = encode.call(this, m, w);
+    const a = m?.fileName && soundOfFile.get(m.fileName);
+    if (a) {
+      writer.uint32((8 << 3) | 2).bytes(Buffer.concat([
+        field(1, Buffer.from(a.fileName)),
+        field(2, a.fileSha256),
+        field(3, Buffer.from(a.mimetype)),
+        ...(a.waveform?.length ? [field(4, a.waveform)] : []),
+      ]));
+    }
+    return writer;
+  };
+}
 
 /**
  * يجهّز رسالة باكدج (من غير ما يبعتها).
- * stickers: [{ webp, animated, emojis? }] (لحد PACK_MAX، وكل واحد أقل من 1 ميجا)
+ * stickers: [{ webp, animated, emojis?, ogg?, waveform? }] (لحد PACK_MAX، وكل واحد أقل من 1 ميجا)
+ * ogg = صوت الستيكر (Ogg/Opus) وwaveform = Buffer، ولو موجودين الستيكر بيتضاف بصوته
+ * opts (للتجربة): sound, contentsJson, tray ('webp' | 'png' | 'raw'), thumb
  */
-export async function makeStickerPack(sock, { name, publisher, description = '', stickers, logger }) {
+export async function makeStickerPack(sock, {
+  name, publisher, description = '', stickers, logger, emoji = '🔊',
+  sound = true, contentsJson = false, tray: trayType = 'webp', thumb: withThumb = true,
+}) {
   const list = stickers.filter((s) => s.webp?.length && s.webp.length <= STICKER_MAX_BYTES).slice(0, PACK_MAX);
   if (!list.length) throw new Error('no stickers for the pack');
   const packId = generateMessageIDV2();
   const files = new Map(); // نفس الستيكر مرتين = ملف واحد
   for (const s of list) files.set(fileNameOf(s.webp), s);
   const cover = list.find((s) => !s.animated) || list[0];
-  const { tray, thumb } = await coverImages(cover.webp);
-  const trayIconFileName = `${packId}.webp`;
-  const zip = makeZip([
-    ...[...files].map(([fileName, s]) => ({ name: fileName, data: s.webp })),
-    { name: trayIconFileName, data: tray },
-  ]);
+  const { tray, thumb, trayExt } = await coverImages(cover.webp, trayType);
+  const trayIconFileName = `${packId}.${trayExt}`;
+  const emojisOf = (s) => (s.emojis?.length ? s.emojis : [emoji]); // واتساب عايز إيموجي واحد على الأقل لكل ستيكر
+  const sounds = [];
+  for (const [fileName, s] of files) {
+    if (!sound || !s.ogg?.length) continue;
+    installAudioField();
+    const audioName = fileNameOf(s.ogg, 'ogg');
+    soundOfFile.set(fileName, {
+      fileName: audioName,
+      fileSha256: createHash('sha256').update(s.ogg).digest(),
+      mimetype: AUDIO_MIME,
+      waveform: s.waveform,
+    });
+    sounds.push({ name: audioName, data: s.ogg });
+  }
+  const entries = [];
+  if (contentsJson) {
+    // نفس الملف اللي تطبيقات الستيكرات بتحطه (contents.json)
+    const contents = {
+      android_play_store_link: '',
+      ios_app_store_link: '',
+      sticker_packs: [{
+        identifier: packId,
+        name,
+        publisher,
+        tray_image_file: trayIconFileName,
+        image_data_version: '1',
+        avoid_cache: false,
+        animated_sticker_pack: list.every((s) => s.animated),
+        pack_description: description,
+        stickers: [...files].map(([fileName, s]) => ({ image_file: fileName, emojis: emojisOf(s) })),
+      }],
+    };
+    entries.push({ name: 'contents.json', data: Buffer.from(JSON.stringify(contents)) });
+  }
+  entries.push(...[...files].map(([fileName, s]) => ({ name: fileName, data: s.webp })), ...sounds, { name: trayIconFileName, data: tray });
+  const zip = makeZip(entries);
   const up = await upload(sock, zip, 'sticker-pack');
   const msg = {
     stickerPackId: packId,
@@ -175,7 +248,7 @@ export async function makeStickerPack(sock, { name, publisher, description = '',
     stickers: [...files].map(([fileName, s]) => ({
       fileName,
       isAnimated: Boolean(s.animated),
-      emojis: s.emojis || [],
+      emojis: emojisOf(s),
       accessibilityLabel: '',
       isLottie: false,
       mimetype: 'image/webp',
@@ -190,7 +263,7 @@ export async function makeStickerPack(sock, { name, publisher, description = '',
     stickerPackSize: zip.length,
     stickerPackOrigin: proto.Message.StickerPackMessage.StickerPackOrigin.USER_CREATED,
   };
-  if (thumb) {
+  if (thumb && withThumb) {
     try {
       const t = await upload(sock, thumb, 'thumbnail-sticker-pack', up.mediaKey);
       Object.assign(msg, {
