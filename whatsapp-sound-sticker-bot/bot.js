@@ -30,7 +30,7 @@ import {
 } from './soundsticker.js';
 
 // ======================= الإعدادات =======================
-const VERSION = '19.2'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
+const VERSION = '19.3'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
 const BOT_NAME = process.env.BOT_NAME || 'ستيكر صوت';
 // الاسم الثابت اللي بيظهر تحت الستيكر في واتساب: «الاسم • اسم الباكج»
 // بيتكتب في texts.js، ومحدش يقدر يغيّره غير الأدمن بأمر /stickername
@@ -477,7 +477,7 @@ async function showChoosePack(who, page = 0) {
     } catch {
       await say(who.jid, body);
     }
-    return menu(who, T.pickPack, paged(items, page, 'gop', [{ id: 'cancel', title: B.cancel }]));
+    return menu(who, fill(T.pickPack, { no: next, done: p.choices?.size || 0, total }), paged(items, page, 'gop', [{ id: 'cancel', title: B.cancel }]));
   }
   await menu(who, body, paged(items, page, 'gop', [{ id: 'cancel', title: B.cancel }]));
 }
