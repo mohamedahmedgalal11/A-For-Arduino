@@ -31,7 +31,7 @@ import {
 import { PACK_MAX, STICKER_MAX_BYTES, makeStickerPack, packSupported, sendStickerPack } from './stickerpack.js';
 
 // ======================= الإعدادات =======================
-const VERSION = '10'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
+const VERSION = '11'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
 const BOT_NAME = process.env.BOT_NAME || 'ستيكر صوت';
 // الاسم الثابت اللي بيظهر تحت الستيكر في واتساب: «الاسم • اسم الباكج»
 // بيتكتب في texts.js، ومحدش يقدر يغيّره غير الأدمن بأمر /stickername
@@ -42,7 +42,8 @@ const ADMINS = (process.env.ADMIN_NUMBERS || '').split(',').map((s) => s.replace
 const PAIR_NUMBER = (process.env.PAIR_NUMBER || '').replace(/\D/g, '');
 const DATA_DIR = process.env.DATA_DIR || './data';
 const AUTH_DIR = process.env.AUTH_DIR || './auth';
-const PAGE = 5; // كام ستيكر يتبعت في المرة الواحدة في المعرض
+const PAGE = 5; // كام ستيكر في المرة الواحدة في قوايم الأدمن
+const GALLERY_PAGE = 20; // كام ستيكر بالصوت يتبعت لما حد يفتح باكج من المعرض
 const PER_LIST = 7; // كام اختيار في القائمة الواحدة (+ السابق والتالي والرجوع = 10)
 const MAX_BATCH = 20; // أقصى عدد فيديوهات أو ستيكرات تتبعت مرة واحدة قبل ما يختار الباكج
 // بعد آخر ستيكر أو فيديو بيستنى كده قبل ما يسأل عن الباكج (علشان لو بيبعت كذا واحد ورا بعض)
@@ -469,6 +470,8 @@ async function showGallery(who, page = 0) {
 
 // أول ما يفتح الباكج: الباكج كله باكدج واحد (يضيفهم مرة واحدة)، وتحته الستيكرات بالصوت.
 // skipPack = من غير الباكدج (زرار «كمان» أو اختيارات قديمة)
+// بيبعت ستيكرات الباكج كلها بالصوت (GALLERY_PAGE في المرة)، كل ستيكر مرة واحدة بس.
+// لو الأدمن شغّل /stickerpack on: بيبعت باكدج واتساب واحد بداله (من غير صوت، ومن غير ما يكرر الستيكرات)
 async function showPack(who, pid, offset = 0, skipPack = false) {
   const all = db.stickers(pid === 'all' ? undefined : pid);
   const nav = [{ id: 'gal', title: B.back }, { id: 'home', title: B.home }, { id: 'end', title: B.finish }];
@@ -476,19 +479,23 @@ async function showPack(who, pid, offset = 0, skipPack = false) {
   if (offset >= all.length) offset = 0;
   await clearMenu(who.jid);
 
-  const page = all.slice(offset, offset + PAGE);
   const packName = pid === 'all' ? ALL_PACKS : db.packName(pid);
   const packs = !skipPack && offset === 0 && packsOn() ? await sendAsPack(who, pid, all) : 0;
-  if (offset === 0) await say(who.jid, fill(packs ? T.packSent : T.packHeader, { pack: packName, count: all.length, what: packs > 1 ? T.thePacks : T.thePack }));
+  if (packs) {
+    return menu(who, fill(T.packSent, { pack: packName, count: all.length, what: packs > 1 ? T.thePacks : T.thePack }), nav);
+  }
+  const page = all.slice(offset, offset + GALLERY_PAGE);
+  if (offset === 0) await say(who.jid, fill(T.packHeader, { pack: packName, count: all.length }));
   await sendStickers(who, page, { info: who.admin });
   if (who.admin) nav.unshift({ id: `adm:pick:${pid}:${offset}`, title: B.delPick });
-  const left = all.length - offset - PAGE;
-  if (left > 0) nav.unshift({ id: `pk1:${pid}:${offset + PAGE}`, title: fill(B.more, { n: Math.min(PAGE, left) }) });
+  const left = all.length - offset - GALLERY_PAGE;
+  if (left > 0) nav.unshift({ id: `pk1:${pid}:${offset + GALLERY_PAGE}`, title: fill(B.more, { n: Math.min(GALLERY_PAGE, left) }) });
   await menu(who, left > 0 ? fill(T.moreLeft, { n: left }) : T.allShown, nav);
 }
 
 // ---------- الباكج كباكدج واتساب واحد (كل الستيكرات تتضاف بدوسة واحدة)
-const packsOn = () => db.setting('stickerPacks', true) && PACKS_OK;
+// الأساسي: مقفول، لأن الباكدج ما بيشيلش صوت
+const packsOn = () => db.setting('stickerPacks', false) && PACKS_OK;
 const PACKS_OK = packSupported();
 const packCache = new Map(); // نفس الستيكرات = نفس الباكدج، مش بنرفعه تاني لمدة 12 ساعة
 const PACK_CACHE_MS = 12 * 60 * 60 * 1000;
@@ -827,7 +834,7 @@ async function adminAct(who, action, p1, p2) {
       return menu(who, fill(T.packsInfo, { list }), [{ id: 'adm', title: B.admBack }, { id: 'home', title: B.home }]);
     }
     case 'packmode':
-      db.setSetting('stickerPacks', !db.setting('stickerPacks', true));
+      db.setSetting('stickerPacks', !db.setting('stickerPacks', false));
       return adminAct(who, 'settings');
     case 'settings':
       return menu(who, fill(T.settings, {
