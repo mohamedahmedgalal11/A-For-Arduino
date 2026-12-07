@@ -30,7 +30,7 @@ import {
 } from './soundsticker.js';
 
 // ======================= الإعدادات =======================
-const VERSION = '19'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
+const VERSION = '19.1'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
 const BOT_NAME = process.env.BOT_NAME || 'ستيكر صوت';
 // الاسم الثابت اللي بيظهر تحت الستيكر في واتساب: «الاسم • اسم الباكج»
 // بيتكتب في texts.js، ومحدش يقدر يغيّره غير الأدمن بأمر /stickername
@@ -221,6 +221,7 @@ async function addPending(who, item, msg) {
   if (Date.now() - (pendings.get(jid)?.at || 0) > 10 * 60 * 1000) dropPending(jid);
   const p = pendings.get(jid) || { items: [], next: 1 };
   item.no = p.next++;
+  item.msg = msg || null;
   p.items.push(item);
   p.at = Date.now();
   pendings.set(jid, p);
@@ -280,9 +281,17 @@ function savePoll(id, secret, options) {
 const optionLabel = (o) => (o.desc ? `${o.title} · ${o.desc}` : o.title).slice(0, 100);
 const noMarkdown = (t) => t.replace(/[*_~]/g, '');
 
+// الرسالة اللي بتتبعت دلوقتي تتعمل Reply على رسالة معينة (بنستخدمها في سؤال الباكج لكل فيديو)
+let quoteMsg = null;
+const quoteOpts = () => (quoteMsg ? { quoted: quoteMsg } : {});
+
 async function sendText(who, body, options) {
   const lines = options.map((o, i) => `*${i + 1}.* ${o.title}${o.desc ? ` (${o.desc})` : ''}`);
-  return say(who.jid, `${body ? `${body}\n\n` : ''}${lines.join('\n')}\n\n🔢 ابعت رقم الاختيار`);
+  const text = `${body ? `${body}\n\n` : ''}${lines.join('\n')}\n\n🔢 ابعت رقم الاختيار`;
+  if (!quoteMsg) return say(who.jid, text);
+  const m = await sock.sendMessage(who.jid, { text }, quoteOpts());
+  keep(m);
+  return m;
 }
 
 async function sendPoll(who, body, options) {
@@ -295,7 +304,7 @@ async function sendPoll(who, body, options) {
   }
   let values = options.map(optionLabel);
   if (values.length === 1) values.push(B.pollFiller); // التصويت لازم يبقى فيه اختيارين على الأقل
-  const m = await sock.sendMessage(who.jid, { poll: { name, values, selectableCount: 1 } });
+  const m = await sock.sendMessage(who.jid, { poll: { name, values, selectableCount: 1 } }, quoteOpts());
   keep(m);
   const secret = m?.message?.messageContextInfo?.messageSecret;
   if (secret) savePoll(m.key.id, secret, options.map((o) => [o.id, optionLabel(o)]));
@@ -311,7 +320,7 @@ async function sendList(who, body, options) {
       sections: [{ title: '', rows: options.map((o) => ({ title: o.title, description: o.desc || '', rowId: o.id })) }],
     },
   };
-  const m = generateWAMessageFromContent(who.jid, content, { userJid: sock.user?.id });
+  const m = generateWAMessageFromContent(who.jid, content, { userJid: sock.user?.id, ...quoteOpts() });
   await sock.relayMessage(who.jid, m.message, { messageId: m.key.id, additionalNodes: [LIST_NODE] });
   keep(m);
   return m;
@@ -330,7 +339,7 @@ async function sendButtons(who, body, options) {
       },
     },
   };
-  const m = generateWAMessageFromContent(who.jid, content, { userJid: sock.user?.id });
+  const m = generateWAMessageFromContent(who.jid, content, { userJid: sock.user?.id, ...quoteOpts() });
   await sock.relayMessage(who.jid, m.message, { messageId: m.key.id, additionalNodes: [BIZ_NODE, BOT_NODE] });
   keep(m);
   return m;
@@ -459,7 +468,13 @@ async function showChoosePack(who, page = 0) {
   const body = next != null && total > 1
     ? fill(T.choosePackOne, { no: next, done: p.choices?.size || 0, total })
     : n > 1 ? fill(T.choosePackMany, { n }) : T.choosePack;
-  await menu(who, body, paged(items, page, 'gop', [{ id: 'cancel', title: B.cancel }]));
+  // سؤال رقم معين: Reply على الفيديو بتاعه
+  quoteMsg = next != null && total > 1 ? p.items.find((it) => it.no === next)?.msg || null : null;
+  try {
+    await menu(who, body, paged(items, page, 'gop', [{ id: 'cancel', title: B.cancel }]));
+  } finally {
+    quoteMsg = null;
+  }
 }
 
 // بعد ما الفيديو أو الستيكر يوصل: نسأله ينشره في أنهي باكج
