@@ -30,7 +30,7 @@ import {
 } from './soundsticker.js';
 
 // ======================= الإعدادات =======================
-const VERSION = '19.4'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
+const VERSION = '19.5'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
 const BOT_NAME = process.env.BOT_NAME || 'ستيكر صوت';
 // الاسم الثابت اللي بيظهر تحت الستيكر في واتساب: «الاسم • اسم الباكج»
 // بيتكتب في texts.js، ومحدش يقدر يغيّره غير الأدمن بأمر /stickername
@@ -235,7 +235,7 @@ async function addPending(who, item, msg) {
   p.at = Date.now();
   pendings.set(jid, p);
   if (!isMade(item)) return; // ستيكرات معمولة Forward: من غير رد على كل واحد، وبتتنشر كلها مع بعض
-  const icon = item.kind === 'video' ? '🎬' : '🖼';
+  const icon = item.kind === 'video' ? '🎬' : item.imported ? '🔊' : '🖼';
   const text = fill(T.gotNo, { n: item.no, icon });
   try {
     keep(await sock.sendMessage(jid, { text }, msg ? { quoted: msg } : {}));
@@ -682,7 +682,7 @@ async function publish(who, pid, nums = null) {
     if (s && (item.kind === 'video' || item.fresh)) made.push(s);
   }
   if (!done.length) return pendingCount(who.jid) ? showChoosePack(who) : undefined;
-  // الستيكرات اللي هو بعتها عنده أصلاً، فمش بنرجّعهاله. اللي اتعملوا من فيديو بيوصلوله
+  // كل الستيكرات اللي اتنشرت (من فيديو أو صورة + فويس أو ستيكرات هو بعتها) بتتبعتله بالـ ID بتاعها
   for (const s of made) {
     try {
       await deliver(who.jid, s);
@@ -1085,7 +1085,8 @@ async function onSticker(who, msg, sticker) {
     return askPack(who);
   }
   const base = join(TMP, randomUUID());
-  const item = { kind: 'sticker', webp: `${base}.webp` };
+  // imported: ستيكر صوت اتبعتله جاهز. بياخد رقم وبيتنشر ويتبعتله زي اللي بيعمله من فيديو
+  const item = { kind: 'sticker', webp: `${base}.webp`, fresh: true, imported: true };
   try {
     const webp = await downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
     item.animated = webpInfo(webp).animated; // وكمان بيتأكد إنه WebP فعلاً
