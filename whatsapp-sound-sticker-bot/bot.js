@@ -31,7 +31,7 @@ import {
 import { PACK_MAX, STICKER_MAX_BYTES, makeStickerPack, packSupported, sendStickerPack } from './stickerpack.js';
 
 // ======================= الإعدادات =======================
-const VERSION = '11'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
+const VERSION = '12'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
 const BOT_NAME = process.env.BOT_NAME || 'ستيكر صوت';
 // الاسم الثابت اللي بيظهر تحت الستيكر في واتساب: «الاسم • اسم الباكج»
 // بيتكتب في texts.js، ومحدش يقدر يغيّره غير الأدمن بأمر /stickername
@@ -332,10 +332,9 @@ async function menu(who, body, options, { mode = buttonsMode() } = {}) {
   if (m?.key?.id) menuMsgs.set(who.jid, m.key);
 }
 
-// الاختيارات القديمة بتتمسح أول ما حد يختار أو يجيله اختيارات جديدة،
-// فمفيش غير آخر اختيارات بس في الشات (الأدمن يقدر يقفلها بـ /clean off)
+// البوت ما بيمسحش أي رسالة. لو الأدمن عايز الاختيارات القديمة تتمسح: /clean on
 const menuMsgs = new Map(); // jid -> key بتاع آخر رسالة فيها اختيارات
-const cleanOn = () => db.setting('cleanMenus', true);
+const cleanOn = () => db.setting('cleanMenus', false);
 async function clearMenu(jid) {
   const key = menuMsgs.get(jid);
   menuMsgs.delete(jid);
