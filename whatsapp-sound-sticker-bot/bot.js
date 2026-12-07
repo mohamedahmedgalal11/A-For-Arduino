@@ -30,7 +30,7 @@ import {
 } from './soundsticker.js';
 
 // ======================= الإعدادات =======================
-const VERSION = '19.6'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
+const VERSION = '19.7'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
 const BOT_NAME = process.env.BOT_NAME || 'ستيكر صوت';
 // الاسم الثابت اللي بيظهر تحت الستيكر في واتساب: «الاسم • اسم الباكج»
 // بيتكتب في texts.js، ومحدش يقدر يغيّره غير الأدمن بأمر /stickername
@@ -511,7 +511,15 @@ async function askPackNow(who) {
     // كذا حاجة: نستناه يقول «تمام» لما يخلص، وبعدها نسأله على الباكج
     if (!p.hinted) {
       p.hinted = true;
-      await say(who.jid, fill(T.sayDone, { n: p.items.length }));
+      // بعد ما يعدي ASK_WAIT_MS من غير حاجة جديدة: نفكّره يبعت «تمام» كـ Reply على آخر حاجة بعتها
+      const text = fill(T.sayDone, { n: pendingNums(who.jid).length });
+      const last = [...p.items].reverse().find((it) => it.msg)?.msg;
+      try {
+        if (!last) throw new Error('no msg');
+        keep(await sock.sendMessage(who.jid, { text }, { quoted: last }));
+      } catch {
+        await say(who.jid, text);
+      }
     }
     return;
   }
