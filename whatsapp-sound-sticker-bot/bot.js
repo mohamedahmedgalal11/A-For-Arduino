@@ -26,11 +26,11 @@ import { join } from 'node:path';
 import { DB, MISC_ID, plain } from './db.js';
 import { ALL_PACKS, B, STICKER_LABEL, T, fill } from './texts.js';
 import {
-  buildSoundSticker, checkFfmpeg, importSound, labelSticker, probe, sendSoundSticker, soundOf, webpInfo,
+  buildSoundSticker, checkFfmpeg, importSound, labelSticker, makeStillWebp, probe, sendSoundSticker, soundOf, webpInfo,
 } from './soundsticker.js';
 
 // ======================= الإعدادات =======================
-const VERSION = '17'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
+const VERSION = '18'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
 const BOT_NAME = process.env.BOT_NAME || 'ستيكر صوت';
 // الاسم الثابت اللي بيظهر تحت الستيكر في واتساب: «الاسم • اسم الباكج»
 // بيتكتب في texts.js، ومحدش يقدر يغيّره غير الأدمن بأمر /stickername
@@ -42,7 +42,9 @@ const PAIR_NUMBER = (process.env.PAIR_NUMBER || '').replace(/\D/g, '');
 const DATA_DIR = process.env.DATA_DIR || './data';
 const AUTH_DIR = process.env.AUTH_DIR || './auth';
 const PAGE = 5; // كام ستيكر في المرة الواحدة في قوايم الأدمن
-const GALLERY_PAGE = 20; // كام ستيكر بالصوت يتبعت لما حد يفتح باكج من المعرض
+const GALLERY_PAGE = 20; // كام ستيكر بالصوت يتبعت للأدمن في المرة لما يفتح باكج
+const COUNT_STEPS = [5, 10, 15, 20, 25, 30, 40, 50]; // الناس بتختار عايزة كام ستيكر من دول
+const VOICE_MAX = 30; // أطول فويس يتحط على صورة (ثانية)
 const PER_LIST = 7; // كام اختيار في القائمة الواحدة (+ السابق والتالي والرجوع = 10)
 const MAX_BATCH = 20; // أقصى عدد فيديوهات أو ستيكرات تتبعت مرة واحدة قبل ما يختار الباكج
 // بعد آخر ستيكر أو فيديو بيستنى كده قبل ما يسأل عن الباكج (علشان لو بيبعت كذا واحد ورا بعض)
@@ -475,21 +477,54 @@ async function showPack(who, pid, offset = 0) {
   await clearMenu(who.jid);
 
   const packName = pid === 'all' ? ALL_PACKS : db.packName(pid);
-  const list = who.admin ? byCreator(all).flat() : all; // الأدمن: ستيكرات كل شخص ورا بعض
+  if (!who.admin) {
+    // الناس العادية: يختار عايز كام ستيكر (5، 10، 15...) على حسب العدد اللي موجود
+    const left = all.length - offset;
+    if (left <= COUNT_STEPS[0]) {
+      if (offset === 0) await say(who.jid, fill(T.packHeader, { pack: packName, count: all.length }));
+      return sendPortion(who, pid, offset, left);
+    }
+    const body = offset === 0 ? fill(T.howMany, { pack: packName, count: all.length }) : fill(T.howManyMore, { n: left });
+    return menu(who, body, [...countOptions(pid, offset, left), ...nav]);
+  }
+  const list = byCreator(all).flat(); // الأدمن: ستيكرات كل شخص ورا بعض
   const page = list.slice(offset, offset + GALLERY_PAGE);
   if (offset === 0) await say(who.jid, fill(T.packHeader, { pack: packName, count: all.length }));
-  await sendStickers(who, page, { info: who.admin });
-  if (who.admin) nav.unshift({ id: `adm:pick:${pid}:0`, title: B.delPick });
+  await sendStickers(who, page, { info: true });
+  nav.unshift({ id: `adm:pick:${pid}:0`, title: B.delPick });
   const left = all.length - offset - GALLERY_PAGE;
   if (left > 0) nav.unshift({ id: `pk1:${pid}:${offset + GALLERY_PAGE}`, title: fill(B.more, { n: Math.min(GALLERY_PAGE, left) }) });
   await menu(who, left > 0 ? fill(T.moreLeft, { n: left }) : T.allShown, nav);
 }
 
 // اللي بيظهر لما حد يدوس على الستيكر: «Meedo GelGel Sound Sticker • ID 3»
-const labelOf = (s) => ({ name: stickerName(), publisher: `ID ${db.num(s)}` });
+const labelOf = (s) => ({ name: stickerName(), publisher: `ID ${db.num(s)}${s.name ? ` · ${s.name}` : ''}` });
+
+// اختيارات «عايز كام ستيكر؟»: 5، 10، 15... لحد اللي فاضل، و«الكل» لو مش كتير
+function countOptions(pid, offset, left) {
+  const opts = COUNT_STEPS.filter((n) => n < left).map((n) => ({ id: `pn:${pid}:${offset}:${n}`, title: fill(B.nStickers, { n }) }));
+  if (left <= COUNT_STEPS[COUNT_STEPS.length - 1]) opts.push({ id: `pn:${pid}:${offset}:${left}`, title: fill(B.allN, { n: left }) });
+  return opts;
+}
+
+// يبعت n ستيكر بالصوت من الباكج، وبعدين يسأله عايز كام كمان
+async function sendPortion(who, pid, offset, n) {
+  const all = db.stickers(pid === 'all' ? undefined : pid);
+  const nav = [{ id: 'gal', title: B.back }, { id: 'home', title: B.home }, { id: 'end', title: B.finish }];
+  if (!all.length) return menu(who, T.packEmpty, nav);
+  if (offset >= all.length) offset = 0;
+  await clearMenu(who.jid);
+  const page = all.slice(offset, offset + Math.max(1, n));
+  await sendStickers(who, page);
+  const next = offset + page.length;
+  const left = all.length - next;
+  if (left > 0) return menu(who, fill(T.howManyMore, { n: left }), [...countOptions(pid, next, left), ...nav]);
+  return menu(who, T.allShown, nav);
+}
 
 const stickerInfo = (s) =>
-  fill(T.stickerInfo, { n: db.num(s), pack: db.packName(s.pack), date: dateOf(s), creator: creatorLine(s) });
+  fill(T.stickerInfo, { n: db.num(s), pack: db.packName(s.pack), date: dateOf(s), creator: creatorLine(s) }) +
+  (s.name ? `\n🏷 ${s.name}` : '');
 
 // يبعت ستيكرات، وللأدمن: تحت كل ستيكر رقمه واسم ورقم اللي عمله
 async function sendStickers(who, list, { info = false } = {}) {
@@ -550,11 +585,11 @@ async function publish(who, pid) {
   const { items } = pending;
   await say(who.jid, items.length > 1 ? fill(T.workingMany, { n: items.length }) : T.working);
   const done = [];
-  const made = []; // اللي اتعملوا من فيديو: دول بس اللي بيتبعتوا لصاحبهم
+  const made = []; // اللي اتعملوا جديد (من فيديو أو صورة + فويس): دول بس اللي بيتبعتوا لصاحبهم
   for (const item of items) {
     const s = await addToGallery(who, pid, item);
     if (s) done.push(s);
-    if (s && item.kind === 'video') made.push(s);
+    if (s && (item.kind === 'video' || item.fresh)) made.push(s);
   }
   if (!done.length) return;
   // الستيكرات اللي هو بعتها عنده أصلاً، فمش بنرجّعهاله. اللي اتعملوا من فيديو بيوصلوله
@@ -671,10 +706,12 @@ async function act(who, id) {
       return say(who.jid, T.bye);
     case 'pk': return showPack(who, x === 'all' ? 'all' : Number(x), Number(y) || 0);
     case 'pk1': return showPack(who, x === 'all' ? 'all' : Number(x), Number(y) || 0);
+    case 'pn': return sendPortion(who, x === 'all' ? 'all' : Number(x), Number(y) || 0, Number(z) || 5);
     case 'go': return publish(who, Number(x));
     case 'gop': return showChoosePack(who, Number(x) || 0);
     case 'cancel':
       dropPending(who.jid);
+      dropHalf(who.jid);
       await say(who.jid, T.cancelled);
       return showWelcome(who);
     case 'del': return deleteSticker(who, Number(x));
@@ -829,6 +866,7 @@ async function adminCommand(who, text) {
       if (!r) return say(who.jid, '🤷‍♂️ مفيش باكج بالاسم ده. ابعت /packs تشوف الأسماء.');
       return say(who.jid, `🗑 «${r.pack.name}» اتمسح، و${r.moved} ستيكر اتنقلوا لـ «${db.packName(MISC_ID)}».`);
     }
+    case '/packrename':
     case '/renamepack': {
       const [oldName, newName] = arg.split('=').map((s) => s?.trim());
       if (!oldName || !newName) return say(who.jid, 'اكتب كده: /renamepack قطط = 🐱 قطط وحيوانات');
@@ -838,6 +876,29 @@ async function adminCommand(who, text) {
     case '/packs': {
       const list = db.menuPacks().map((p) => `• ${p.name} (${db.count(p.id)})`).join('\n');
       return say(who.jid, `📦 *الباكجات:*\n${list}\n\nكل الستيكرات: ${db.count()}`);
+    }
+    case '/stickerrename': {
+      // /stickerrename 3 = الاسم   (أو /stickerrename 3 - علشان تشيل الاسم)
+      const m = toAsciiDigits(arg).match(/^#?\s*(\d+)\s*(?:=|:)?\s*(.*)$/s);
+      if (!m) return say(who.jid, T.stickerRenameHow);
+      const s = db.byNum(Number(m[1]));
+      if (!s) return say(who.jid, T.notFound);
+      const name = m[2].trim();
+      if (!name) return say(who.jid, T.stickerRenameHow);
+      if (name === '-') delete s.name;
+      else s.name = name.slice(0, 60);
+      db.save();
+      await deliver(who.jid, s).catch((e) => console.error('❌', e.message));
+      return say(who.jid, s.name ? fill(T.stickerRenamed, { n: db.num(s), name: s.name }) : fill(T.stickerUnnamed, { n: db.num(s) }));
+    }
+    case '/soundrename': {
+      // /soundrename 3  ← وبعدها يبعت الفويس أو الصوت الجديد
+      const m = toAsciiDigits(arg).match(/^#?\s*(\d+)$/);
+      if (!m) return say(who.jid, T.soundRenameHow);
+      const s = db.byNum(Number(m[1]));
+      if (!s) return say(who.jid, T.notFound);
+      soundEdits.set(who.jid, { id: s.id, at: Date.now() });
+      return say(who.jid, fill(T.soundAsk, { n: db.num(s) }));
     }
     case '/clean': {
       const on = { on: true, off: false }[arg.toLowerCase()];
@@ -878,7 +939,9 @@ async function adminCommand(who, text) {
         who.jid,
         '🛠 *أوامر الأدمن:*\n' +
           'ابعت أي رسالة ← هيظهرلك اختيار «لوحة الأدمن»\n' +
-          '/addpack اسم، اسم تاني\n/delpack اسم\n/renamepack القديم = الجديد\n/packs\n' +
+          '/addpack اسم، اسم تاني\n/delpack اسم\n/packrename القديم = الجديد ← يغيّر اسم باكج\n/packs\n' +
+          '/stickerrename 3 = الاسم ← يسمّي الستيكر رقم 3\n' +
+          '/soundrename 3 ← يغيّر صوت الستيكر رقم 3 (ابعت بعدها الفويس الجديد)\n' +
           '/buttons ← شكل الاختيارات (تصويت، أزرار، قائمة، أرقام)\n' +
           '/stickername الاسم ← اللي بيظهر تحت الستيكر\n' +
           '/clean on أو off ← الاختيارات القديمة تتمسح ولا تفضل\n' +
@@ -916,6 +979,11 @@ async function onSticker(who, msg, sticker) {
     return askPack(who);
   }
   const audio = soundOf(sticker);
+  if (!audio) {
+    // الستيكرات اللي من غير صوت ما بتتضافش للمعرض
+    await say(who.jid, T.needSound);
+    return askPack(who);
+  }
   const base = join(TMP, randomUUID());
   const item = { kind: 'sticker', webp: `${base}.webp` };
   try {
@@ -945,6 +1013,114 @@ async function onSticker(who, msg, sticker) {
   }
   addPending(who.jid, item);
   await askPack(who);
+}
+
+// ---------- صورة + فويس = ستيكر صوت
+// الاتنين ممكن ييجوا بأي ترتيب، وبيتقابلوا لو بينهم أقل من 10 دقايق
+const halves = new Map(); // jid -> { image?: webpPath, voice?: { ogg, seconds, waveform }, at }
+const soundEdits = new Map(); // jid الأدمن -> { id, at }: مستني الصوت الجديد لستيكر
+const HALF_MS = 10 * 60 * 1000;
+function dropHalf(jid) {
+  const h = halves.get(jid);
+  for (const f of [h?.image, h?.voice?.ogg]) if (f) rmSync(f, { force: true });
+  halves.delete(jid);
+}
+function freshHalf(jid) {
+  const h = halves.get(jid);
+  if (h && Date.now() - h.at > HALF_MS) dropHalf(jid);
+  return halves.get(jid) || { at: Date.now() };
+}
+async function joinHalves(who, h) {
+  if (!h.image || !h.voice) {
+    h.at = Date.now();
+    halves.set(who.jid, h);
+    return say(who.jid, h.image ? T.needVoice : T.needImage);
+  }
+  halves.delete(who.jid);
+  addPending(who.jid, {
+    kind: 'sticker',
+    webp: h.image,
+    ogg: h.voice.ogg,
+    seconds: h.voice.seconds,
+    waveform: h.voice.waveform,
+    animated: false,
+    fresh: true, // اتعمل دلوقتي من صورة + فويس، فبيتبعتله زي ستيكر الفيديو
+  });
+  console.log(`🖼🎤 ${who.name}: صورة + فويس = ستيكر صوت`);
+  return askPack(who);
+}
+
+async function onImage(who, msg) {
+  if (pendingCount(who.jid) >= MAX_BATCH) return tooMany(who);
+  const base = join(TMP, randomUUID());
+  try {
+    const buf = await downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
+    writeFileSync(`${base}.img`, buf);
+    await makeStillWebp(`${base}.img`, `${base}.webp`);
+  } catch (e) {
+    rmSync(`${base}.webp`, { force: true });
+    console.error('❌ image failed:', e.message);
+    return say(who.jid, T.imageFailed);
+  } finally {
+    rmSync(`${base}.img`, { force: true });
+  }
+  const h = freshHalf(who.jid);
+  if (h.image) rmSync(h.image, { force: true }); // صورة جديدة مكان القديمة
+  h.image = `${base}.webp`;
+  return joinHalves(who, h);
+}
+
+async function onAudio(who, audio) {
+  const edit = soundEdits.get(who.jid);
+  if (edit && Date.now() - edit.at > HALF_MS) soundEdits.delete(who.jid);
+  if (who.admin && soundEdits.has(who.jid)) return replaceSound(who, audio);
+  if (pendingCount(who.jid) >= MAX_BATCH) return tooMany(who);
+  const ogg = join(TMP, `${randomUUID()}.ogg`);
+  let info;
+  try {
+    info = await importSound(await downloadSound(audio), ogg, {
+      mimetype: audio.mimetype,
+      seconds: audio.seconds,
+      waveform: audio.waveform,
+      maxSeconds: VOICE_MAX,
+    });
+  } catch (e) {
+    rmSync(ogg, { force: true });
+    console.error('❌ voice failed:', e.message);
+    return say(who.jid, T.soundFailed);
+  }
+  const h = freshHalf(who.jid);
+  if (h.voice) rmSync(h.voice.ogg, { force: true });
+  h.voice = { ogg, ...info };
+  return joinHalves(who, h);
+}
+
+// /soundrename: الصوت الجديد وصل، يتحط مكان صوت الستيكر
+async function replaceSound(who, audio) {
+  const { id } = soundEdits.get(who.jid);
+  soundEdits.delete(who.jid);
+  const s = db.get(id);
+  if (!s) return say(who.jid, T.notFound);
+  const tmp = join(TMP, `${randomUUID()}.ogg`);
+  try {
+    const info = await importSound(await downloadSound(audio), tmp, {
+      mimetype: audio.mimetype,
+      seconds: audio.seconds,
+      waveform: audio.waveform,
+      maxSeconds: VOICE_MAX,
+    });
+    renameSync(tmp, db.file(s.id, 'ogg'));
+    Object.assign(s, { seconds: info.seconds, waveform: info.waveform, soundSha: sha256(readFileSync(db.file(s.id, 'ogg'))) });
+    delete s.sound;
+    db.save();
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    console.error('❌ sound replace failed:', e.message);
+    return say(who.jid, T.soundFailed);
+  }
+  console.log(`🔁 صوت الستيكر ${db.num(s)} اتغيّر`);
+  await deliver(who.jid, s).catch((e) => console.error('❌', e.message));
+  return say(who.jid, fill(T.soundChanged, { n: db.num(s) }));
 }
 
 async function downloadSound(audio) {
@@ -996,6 +1172,8 @@ async function onMessage(msg) {
   const who = await identify(msg);
   const video = videoOf(content);
   const sticker = content.stickerMessage;
+  const image = imageOf(content);
+  const audio = content.audioMessage;
   let choice = tappedChoice(content);
   if (content.pollUpdateMessage) {
     const v = await votedChoice(msg, content.pollUpdateMessage);
@@ -1006,6 +1184,8 @@ async function onMessage(msg) {
   let what = text || '[رسالة]';
   if (video) what = '[فيديو]';
   else if (sticker) what = soundOf(sticker) ? '[ستيكر صوت]' : '[ستيكر]';
+  else if (image) what = '[صورة]';
+  else if (audio) what = audio.ptt ? '[فويس]' : '[صوت]';
   else if (choice?.id) what = `[اختار ${choice.id}]`;
   else if (choice?.unknownVote) what = '[تصويت]';
   console.log(`📩 ${who.name} (${who.number ? '+' + who.number : 'lid ' + who.lid}): ${what}`);
@@ -1013,6 +1193,8 @@ async function onMessage(msg) {
   try {
     if (video) await onVideo(who, { msg, caption: video.caption, fileLength: video.fileLength });
     else if (sticker) await onSticker(who, msg, sticker);
+    else if (image) await onImage(who, msg);
+    else if (audio) await onAudio(who, audio);
     else if (choice?.id) await act(who, choice.id);
     else if (choice?.unknownVote) {
       // مش عارفين اختار إيه: نبعتله نفس الاختيارات بالأرقام
@@ -1027,6 +1209,11 @@ async function onMessage(msg) {
     console.error('❌ error:', e);
     await say(jid, T.failed).catch(() => {});
   }
+}
+
+function imageOf(content) {
+  const doc = content.documentMessage;
+  return content.imageMessage || (doc?.mimetype?.startsWith('image/') && !doc.mimetype.includes('gif') ? doc : null);
 }
 
 function videoOf(content) {
@@ -1103,7 +1290,7 @@ async function start() {
       const jid = m.key?.remoteJid;
       if (!jid || m.key.fromMe || !m.message) continue;
       const c = normalizeMessageContent(m.message) || {};
-      inOrder(jid, Boolean(videoOf(c) || c.stickerMessage), () => onMessage(m));
+      inOrder(jid, Boolean(videoOf(c) || c.stickerMessage || imageOf(c) || c.audioMessage), () => onMessage(m));
     }
   });
 }

@@ -98,6 +98,25 @@ async function makeWebp(input, start, dur, out) {
   throw new Error('sticker too large');
 }
 
+const MAX_STILL_BYTES = 100 * 1024; // واتساب: الستيكر الثابت أقل من 100KB
+
+/** صورة -> ستيكر WebP ثابت 512×512 (الصورة جوه المربع والباقي شفاف). */
+export async function makeStillWebp(input, out) {
+  const fit =
+    `scale=${STICKER_SIZE}:${STICKER_SIZE}:force_original_aspect_ratio=decrease,` +
+    `format=rgba,pad=${STICKER_SIZE}:${STICKER_SIZE}:(ow-iw)/2:(oh-ih)/2:color=0x00000000,setsar=1`;
+  for (const q of [80, 65, 50, 35, 20]) {
+    await run(FFMPEG, [
+      '-hide_banner', '-loglevel', 'error', '-y', '-i', input,
+      '-frames:v', '1', '-vf', fit,
+      '-c:v', 'libwebp', '-lossless', '0', '-q:v', String(q), '-compression_level', '4',
+      '-f', 'webp', out,
+    ]);
+    if ((await stat(out)).size <= MAX_STILL_BYTES) return;
+  }
+  throw new Error('sticker too large');
+}
+
 // 64 bars, 0..100, from mono 16-bit PCM at 8 kHz (same as WhatsApp voice notes)
 async function waveform(oggPath) {
   const pcm = await run(FFMPEG, [
@@ -269,8 +288,9 @@ export async function buildSoundSticker(input, { start = 0, duration, outBase, p
  * The sound of a sticker someone sent: keep it if it's already Ogg/Opus that WhatsApp
  * takes, otherwise convert it. Writes `oggPath` and returns { seconds, waveform }.
  */
-export async function importSound(input, oggPath, { mimetype = '', seconds, waveform: wave } = {}) {
-  if (/ogg/i.test(mimetype) && /opus/i.test(mimetype) && input.length <= MAX_OGG_BYTES) {
+export async function importSound(input, oggPath, { mimetype = '', seconds, waveform: wave, maxSeconds = 30 } = {}) {
+  const short = !seconds || Number(seconds) <= maxSeconds;
+  if (/ogg/i.test(mimetype) && /opus/i.test(mimetype) && input.length <= MAX_OGG_BYTES && short) {
     await writeFile(oggPath, input);
   } else {
     const tmp = `${oggPath}.in`;
@@ -278,13 +298,13 @@ export async function importSound(input, oggPath, { mimetype = '', seconds, wave
     try {
       const info = await probe(tmp);
       if (!info.hasAudio) throw Object.assign(new Error('NO_AUDIO'), { code: 'NO_AUDIO' });
-      await makeOgg(tmp, 0, Math.min(info.duration || 30, 30), oggPath);
+      await makeOgg(tmp, 0, Math.min(info.duration || maxSeconds, maxSeconds), oggPath);
     } finally {
       await rm(tmp, { force: true });
     }
   }
-  const secs = Number(seconds) || Math.max(1, Math.round((await probe(oggPath)).duration));
-  const bars = wave?.length ? Buffer.from(wave) : await waveform(oggPath);
+  const secs = short && Number(seconds) ? Number(seconds) : Math.max(1, Math.round((await probe(oggPath)).duration));
+  const bars = short && wave?.length ? Buffer.from(wave) : await waveform(oggPath);
   return { seconds: secs, waveform: bars.toString('base64') };
 }
 
