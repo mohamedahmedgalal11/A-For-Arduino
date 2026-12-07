@@ -26,12 +26,12 @@ import { join } from 'node:path';
 import { DB, MISC_ID, plain } from './db.js';
 import { ALL_PACKS, B, STICKER_LABEL, T, fill } from './texts.js';
 import {
-  buildSoundSticker, checkFfmpeg, importSound, labelSticker, probe, sendSoundSticker, soundOf, webpInfo,
+  buildSoundSticker, checkFfmpeg, fieldsOf, importSound, labelSticker, probe, rawPackOf, sendSoundSticker, soundOf, webpInfo,
 } from './soundsticker.js';
 import { PACK_MAX, STICKER_MAX_BYTES, makeStickerPack, packSupported, sendStickerPack } from './stickerpack.js';
 
 // ======================= الإعدادات =======================
-const VERSION = '14'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
+const VERSION = '15'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
 const BOT_NAME = process.env.BOT_NAME || 'ستيكر صوت';
 // الاسم الثابت اللي بيظهر تحت الستيكر في واتساب: «الاسم • اسم الباكج»
 // بيتكتب في texts.js، ومحدش يقدر يغيّره غير الأدمن بأمر /stickername
@@ -524,14 +524,14 @@ function packParts(list) {
 
 async function buildPack(name, publisher, list, opts = {}) {
   const sound = opts.sound ?? packSound();
-  const key = JSON.stringify([stickerName(), name, publisher, sound, opts, list.map((s) => s.id)]);
+  const key = JSON.stringify([stickerName(), name, publisher, sound, opts, list.map((s) => [s.id, db.num(s)])]);
   const hit = packCache.get(key);
   if (hit && Date.now() - hit.at < PACK_CACHE_MS) return hit.pack;
   const stickers = [];
   for (const s of list) {
     const hasSound = sound && s.sound !== false;
     const ogg = hasSound ? readFileSync(db.file(s.id, 'ogg')) : null;
-    const webp = labelSticker(readFileSync(db.file(s.id, 'webp')), ogg, { name: stickerName(), publisher: db.packName(s.pack) });
+    const webp = labelSticker(readFileSync(db.file(s.id, 'webp')), ogg, labelOf(s));
     if (webp.length > STICKER_MAX_BYTES) continue;
     stickers.push({
       webp,
@@ -595,6 +595,9 @@ async function packTest(who) {
   await say(who.jid, T.packTestAsk);
 }
 
+// اللي بيظهر لما حد يدوس على الستيكر: «Meedo GelGel Sound Sticker • ID 3»
+const labelOf = (s) => ({ name: stickerName(), publisher: `ID ${db.num(s)}` });
+
 const stickerInfo = (s) =>
   fill(T.stickerInfo, { n: db.num(s), pack: db.packName(s.pack), date: dateOf(s), creator: creatorLine(s) });
 
@@ -654,7 +657,7 @@ async function sendCreatorGroups(who, groups, packLabel) {
 // يبعت ستيكر محفوظ
 async function deliver(jid, s) {
   const webp = readFileSync(db.file(s.id, 'webp'));
-  const label = { name: stickerName(), publisher: db.packName(s.pack) };
+  const label = labelOf(s);
   const animated = s.animated !== false;
   if (s.sound === false) {
     // ستيكر من غير صوت (حد بعته للبوت كده)
@@ -1072,6 +1075,11 @@ async function onSticker(who, msg, sticker) {
     return askPack(who);
   }
   const audio = soundOf(sticker);
+  if (!audio) {
+    // المعرض للستيكرات اللي بصوت بس
+    await say(who.jid, T.needSound);
+    return askPack(who);
+  }
   const base = join(TMP, randomUUID());
   const item = { kind: 'sticker', webp: `${base}.webp` };
   try {
@@ -1101,6 +1109,63 @@ async function onSticker(who, msg, sticker) {
   }
   addPending(who.jid, item);
   await askPack(who);
+}
+
+// الأدمن بعت باكدج ستيكرات: نقرا هو معمول إزاي (خصوصاً الصوت)، علشان نعمل باكدجاتنا زيه بالظبط
+async function inspectPack(who, msg, p) {
+  const lines = [`🔍 *باكدج:* ${p.name || '؟'} · ${p.publisher || ''}`, `📦 ${p.stickers?.length || 0} ستيكر · origin ${p.stickerPackOrigin ?? '-'}`];
+  const raw = rawPackOf(p);
+  const report = { name: p.name, publisher: p.publisher, origin: p.stickerPackOrigin, tray: p.trayIconFileName, stickers: [] };
+  if (raw) {
+    const top = fieldsOf(raw);
+    report.topFields = [...new Set(top.map((f) => f.no))];
+    for (const f of top.filter((x) => x.no === 4)) {
+      const sub = fieldsOf(f.bytes);
+      const str = (no) => sub.find((x) => x.no === no)?.bytes.toString();
+      const st = { fileName: str(1), mimetype: str(6), fields: [...new Set(sub.map((x) => x.no))] };
+      const audio = sub.find((x) => x.no === 8);
+      if (audio) {
+        const a = fieldsOf(audio.bytes);
+        st.audio = {
+          fileName: a.find((x) => x.no === 1)?.bytes.toString(),
+          sha: a.find((x) => x.no === 2)?.bytes.length,
+          mimetype: a.find((x) => x.no === 3)?.bytes.toString(),
+          waveform: a.find((x) => x.no === 4)?.bytes.length,
+          fields: a.map((x) => x.no),
+        };
+      }
+      report.stickers.push(st);
+    }
+  }
+  const withSound = report.stickers.filter((s) => s.audio);
+  lines.push(`🔊 فيه صوت في: ${withSound.length} ستيكر`);
+  if (withSound[0]) lines.push(`🎵 ${JSON.stringify(withSound[0].audio)}`);
+  if (report.stickers[0]) lines.push(`🖼 ${JSON.stringify({ ...report.stickers[0], audio: undefined })}`);
+  if (report.topFields) lines.push(`🧩 حقول: ${report.topFields.join(',')}`);
+  try {
+    const parts = [];
+    for await (const part of await downloadContentFromMessage(p, 'sticker-pack')) parts.push(part);
+    const zip = Buffer.concat(parts);
+    const names = [];
+    for (let i = zip.indexOf(0x50); i >= 0 && i < zip.length - 46; i = zip.indexOf(0x50, i + 1)) {
+      if (zip.readUInt32LE(i) !== 0x02014b50) continue; // central directory
+      names.push(zip.subarray(i + 46, i + 46 + zip.readUInt16LE(i + 28)).toString());
+    }
+    report.zip = names;
+    const dir = join(DATA_DIR, 'debug');
+    mkdirSync(dir, { recursive: true });
+    const stamp = Date.now();
+    writeFileSync(join(dir, `pack-${stamp}.zip`), zip);
+    writeFileSync(join(dir, `pack-${stamp}.json`), JSON.stringify(report, null, 2));
+    const exts = names.reduce((m, n) => ((m[n.split('.').pop()] = (m[n.split('.').pop()] || 0) + 1), m), {});
+    lines.push(`🗂 جوه الـ zip: ${JSON.stringify(exts)}`);
+    lines.push(`📄 ${names.slice(0, 4).join(' | ')}`);
+    lines.push(`💾 اتحفظ في data/debug/pack-${stamp}.json`);
+  } catch (e) {
+    lines.push(`⚠️ ما قدرتش أنزّل الباكدج: ${e.message}`);
+  }
+  console.log('🔍 باكدج اتبعت:', JSON.stringify(report));
+  await say(who.jid, lines.join('\n'));
 }
 
 async function downloadSound(audio) {
@@ -1167,7 +1232,8 @@ async function onMessage(msg) {
   console.log(`📩 ${who.name} (${who.number ? '+' + who.number : 'lid ' + who.lid}): ${what}`);
 
   try {
-    if (video) await onVideo(who, { msg, caption: video.caption, fileLength: video.fileLength });
+    if (content.stickerPackMessage && who.admin) await inspectPack(who, msg, content.stickerPackMessage);
+    else if (video) await onVideo(who, { msg, caption: video.caption, fileLength: video.fileLength });
     else if (sticker) await onSticker(who, msg, sticker);
     else if (choice?.id) await act(who, choice.id);
     else if (choice?.unknownVote) {
