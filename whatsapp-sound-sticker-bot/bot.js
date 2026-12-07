@@ -30,12 +30,14 @@ import {
 } from './soundsticker.js';
 
 // ======================= الإعدادات =======================
-const VERSION = '18'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
+const VERSION = '19'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
 const BOT_NAME = process.env.BOT_NAME || 'ستيكر صوت';
 // الاسم الثابت اللي بيظهر تحت الستيكر في واتساب: «الاسم • اسم الباكج»
 // بيتكتب في texts.js، ومحدش يقدر يغيّره غير الأدمن بأمر /stickername
 const stickerName = () => db.setting('label', STICKER_LABEL);
-const MAX_SECONDS = Math.min(10, Math.max(1, Number(process.env.MAX_SECONDS) || 6));
+// أطول مدة للستيكر (الصوت): دقيقة. الصورة المتحركة بتاخد لحد ANIM_SECONDS وبتتكرر مع الصوت
+const MAX_SECONDS = Math.min(60, Math.max(1, Number(process.env.STICKER_SECONDS) || 60));
+const MAX_VIDEOS = 10; // أقصى عدد فيديوهات تتبعت مرة واحدة
 const MAX_MB = Number(process.env.MAX_MB) || 64;
 const ADMINS = (process.env.ADMIN_NUMBERS || '').split(',').map((s) => s.replace(/\D/g, '')).filter(Boolean);
 const PAIR_NUMBER = (process.env.PAIR_NUMBER || '').replace(/\D/g, '');
@@ -44,7 +46,7 @@ const AUTH_DIR = process.env.AUTH_DIR || './auth';
 const PAGE = 5; // كام ستيكر في المرة الواحدة في قوايم الأدمن
 const GALLERY_PAGE = 20; // كام ستيكر بالصوت يتبعت للأدمن في المرة لما يفتح باكج
 const COUNT_STEPS = [5, 10, 15, 20, 25, 30, 40, 50]; // الناس بتختار عايزة كام ستيكر من دول
-const VOICE_MAX = 30; // أطول فويس يتحط على صورة (ثانية)
+const VOICE_MAX = 60; // أطول فويس يتحط على صورة (ثانية)
 const PER_LIST = 7; // كام اختيار في القائمة الواحدة (+ السابق والتالي والرجوع = 10)
 const MAX_BATCH = 20; // أقصى عدد فيديوهات أو ستيكرات تتبعت مرة واحدة قبل ما يختار الباكج
 // بعد آخر ستيكر أو فيديو بيستنى كده قبل ما يسأل عن الباكج (علشان لو بيبعت كذا واحد ورا بعض)
@@ -212,14 +214,30 @@ function dropPending(jid) {
   pendings.delete(jid);
 }
 
-function addPending(jid, item) {
+// كل حاجة بتوصل بتاخد رقم (1، 2، 3...) والبوت بيرد عليها بيه، علشان بعدين يقول أنهي أرقام تتحط في أنهي باكج
+async function addPending(who, item, msg) {
+  const jid = who.jid;
   // حاجات قديمة ما اختارلهاش باكج (من أكتر من 10 دقايق) ما تتنشرش مع الجديدة
   if (Date.now() - (pendings.get(jid)?.at || 0) > 10 * 60 * 1000) dropPending(jid);
-  const p = pendings.get(jid) || { items: [] };
+  const p = pendings.get(jid) || { items: [], next: 1 };
+  item.no = p.next++;
   p.items.push(item);
   p.at = Date.now();
   pendings.set(jid, p);
+  if (!isMade(item)) return; // ستيكرات معمولة Forward: من غير رد على كل واحد، وبتتنشر كلها مع بعض
+  const icon = item.kind === 'video' ? '🎬' : '🖼';
+  const text = fill(T.gotNo, { n: item.no, icon });
+  try {
+    keep(await sock.sendMessage(jid, { text }, msg ? { quoted: msg } : {}));
+  } catch {
+    await say(jid, text);
+  }
 }
+// اللي البوت هيعمله (فيديو أو صورة + فويس) بياخد رقم يتختار بيه
+const isMade = (it) => it.kind === 'video' || Boolean(it.fresh);
+const pendingNums = (jid) => (pendings.get(jid)?.items || []).filter(isMade).map((it) => it.no);
+const numList = (nums) => nums.join('، ');
+
 const pendingCount = (jid) => pendings.get(jid)?.items.length || 0;
 
 // بعت أكتر من MAX_BATCH مرة واحدة: نقوله مرة واحدة بس
@@ -428,13 +446,19 @@ async function showWelcome(who) {
 }
 
 async function showCreate(who) {
-  await ask(who, fill(T.create, { max: MAX_SECONDS }));
+  await ask(who, fill(T.create, { max: MAX_SECONDS >= 60 ? T.aMinute : fill(T.nSeconds, { n: MAX_SECONDS }), videos: MAX_VIDEOS }));
 }
 
 async function showChoosePack(who, page = 0) {
   const items = db.packs().map((p) => ({ id: `go:${p.id}`, title: p.name }));
   const n = pendingCount(who.jid);
-  const body = n > 1 ? fill(T.choosePackMany, { n }) : T.choosePack;
+  const p = pendings.get(who.jid);
+  const total = pendingNums(who.jid).length;
+  const next = nextUnassigned(who.jid);
+  // كذا فيديو: بنسأله على كل رقم لوحده (رقم 1 في أنهي باكج؟ بعدها رقم 2...)
+  const body = next != null && total > 1
+    ? fill(T.choosePackOne, { no: next, done: p.choices?.size || 0, total })
+    : n > 1 ? fill(T.choosePackMany, { n }) : T.choosePack;
   await menu(who, body, paged(items, page, 'gop', [{ id: 'cancel', title: B.cancel }]));
 }
 
@@ -453,7 +477,35 @@ function askPack(who) {
 async function askPackNow(who) {
   if (!pendingCount(who.jid) || moreMediaComing(who.jid) || askTimers.has(who.jid)) return;
   if (!db.packs().length) return publish(who, MISC_ID);
+  const p = pendings.get(who.jid);
+  if (pendingNums(who.jid).length > 1 && !p.asked) {
+    // كذا حاجة: نستناه يقول «تمام» لما يخلص، وبعدها نسأله على الباكج
+    if (!p.hinted) {
+      p.hinted = true;
+      await say(who.jid, fill(T.sayDone, { n: p.items.length }));
+    }
+    return;
+  }
   await showChoosePack(who);
+}
+
+// اختار باكج وعنده كذا حاجة: يكتب أنهي أرقام تتحط فيه
+function nextUnassigned(jid) {
+  const p = pendings.get(jid);
+  return pendingNums(jid).find((no) => !p?.choices?.has(no)) ?? null;
+}
+async function choosePack(who, pid) {
+  const p = pendings.get(who.jid);
+  const nums = pendingNums(who.jid);
+  if (!p || nums.length <= 1) return publish(who, pid);
+  const no = nextUnassigned(who.jid);
+  if (no != null) (p.choices ||= new Map()).set(no, pid);
+  if (nextUnassigned(who.jid) != null) return showChoosePack(who);
+  // كل رقم اتحدد له باكج: ننشر كل باكج بالأرقام بتاعته
+  p.finalizing = true;
+  const groups = new Map();
+  for (const [n, id] of p.choices) groups.set(id, [...(groups.get(id) || []), n]);
+  for (const [id, list] of groups) await publish(who, id, list);
 }
 
 async function showGallery(who, page = 0) {
@@ -572,17 +624,26 @@ async function deliver(jid, s) {
 }
 
 // ======================= النشر =======================
-async function publish(who, pid) {
+// nums: أنهي أرقام تتنشر في الباكج ده (من غير nums = كلهم). الباقي بيفضل مستني باكج
+async function publish(who, pid, nums = null) {
   const pending = pendings.get(who.jid);
   if (!pending?.items.length) {
     await say(who.jid, T.videoFirst);
     return showCreate(who);
   }
-  pendings.delete(who.jid);
   clearTimeout(askTimers.get(who.jid));
   askTimers.delete(who.jid);
   menus.delete(who.jid);
-  const { items } = pending;
+  // الستيكرات المعمولة Forward بتتنشر مع أول باكج يختاره
+  const items = nums ? pending.items.filter((it) => nums.includes(it.no) || !isMade(it)) : pending.items;
+  const rest = pending.items.filter((it) => !items.includes(it));
+  if (rest.length) {
+    pending.items = rest;
+    pending.at = Date.now();
+    pending.asked = true;
+  } else {
+    pendings.delete(who.jid);
+  }
   await say(who.jid, items.length > 1 ? fill(T.workingMany, { n: items.length }) : T.working);
   const done = [];
   const made = []; // اللي اتعملوا جديد (من فيديو أو صورة + فويس): دول بس اللي بيتبعتوا لصاحبهم
@@ -591,7 +652,7 @@ async function publish(who, pid) {
     if (s) done.push(s);
     if (s && (item.kind === 'video' || item.fresh)) made.push(s);
   }
-  if (!done.length) return;
+  if (!done.length) return pendingCount(who.jid) ? showChoosePack(who) : undefined;
   // الستيكرات اللي هو بعتها عنده أصلاً، فمش بنرجّعهاله. اللي اتعملوا من فيديو بيوصلوله
   for (const s of made) {
     try {
@@ -609,6 +670,11 @@ async function publish(who, pid) {
   else if (done.length > 1) body = fill(T.publishedMany, { n: done.length, pack });
   else body = fill(T.published, { pack });
   if (made.length && added) body += '\n' + fill(T.addedToo, { n: added });
+  if (pendingCount(who.jid) && !pending.finalizing) {
+    // لسه فيه أرقام ما اتحطتش في باكج: نسأله عليها
+    await say(who.jid, body);
+    return showChoosePack(who);
+  }
   await menu(who, body, [
     { id: 'gal', title: B.galleryShort },
     { id: 'new', title: B.newSticker },
@@ -707,7 +773,7 @@ async function act(who, id) {
     case 'pk': return showPack(who, x === 'all' ? 'all' : Number(x), Number(y) || 0);
     case 'pk1': return showPack(who, x === 'all' ? 'all' : Number(x), Number(y) || 0);
     case 'pn': return sendPortion(who, x === 'all' ? 'all' : Number(x), Number(y) || 0, Number(z) || 5);
-    case 'go': return publish(who, Number(x));
+    case 'go': return choosePack(who, Number(x));
     case 'gop': return showChoosePack(who, Number(x) || 0);
     case 'cancel':
       dropPending(who.jid);
@@ -953,6 +1019,11 @@ async function adminCommand(who, text) {
 // ======================= استقبال الرسايل =======================
 async function onVideo(who, media) {
   if (pendingCount(who.jid) >= MAX_BATCH) return tooMany(who);
+  const videos = (pendings.get(who.jid)?.items || []).filter((it) => it.kind === 'video').length;
+  if (videos >= MAX_VIDEOS) {
+    await say(who.jid, fill(T.tooManyVideos, { n: MAX_VIDEOS }));
+    return askPack(who);
+  }
   const size = Number(media.fileLength || 0);
   if (size > MAX_MB * 1024 * 1024) {
     await say(who.jid, fill(T.tooBig, { mb: MAX_MB }));
@@ -967,7 +1038,7 @@ async function onVideo(who, media) {
     await say(who.jid, info?.hasVideo ? T.noAudio : T.noVideo);
     return askPack(who);
   }
-  addPending(who.jid, { kind: 'video', path, ...parseCaption(media.caption || '') });
+  await addPending(who, { kind: 'video', path, ...parseCaption(media.caption || '') }, media.msg);
   await askPack(who);
 }
 
@@ -1011,7 +1082,7 @@ async function onSticker(who, msg, sticker) {
     await say(who.jid, audio ? T.soundFailed : T.failed);
     return askPack(who);
   }
-  addPending(who.jid, item);
+  await addPending(who, item, msg);
   await askPack(who);
 }
 
@@ -1030,14 +1101,14 @@ function freshHalf(jid) {
   if (h && Date.now() - h.at > HALF_MS) dropHalf(jid);
   return halves.get(jid) || { at: Date.now() };
 }
-async function joinHalves(who, h) {
+async function joinHalves(who, h, msg) {
   if (!h.image || !h.voice) {
     h.at = Date.now();
     halves.set(who.jid, h);
     return say(who.jid, h.image ? T.needVoice : T.needImage);
   }
   halves.delete(who.jid);
-  addPending(who.jid, {
+  await addPending(who, {
     kind: 'sticker',
     webp: h.image,
     ogg: h.voice.ogg,
@@ -1045,7 +1116,7 @@ async function joinHalves(who, h) {
     waveform: h.voice.waveform,
     animated: false,
     fresh: true, // اتعمل دلوقتي من صورة + فويس، فبيتبعتله زي ستيكر الفيديو
-  });
+  }, msg);
   console.log(`🖼🎤 ${who.name}: صورة + فويس = ستيكر صوت`);
   return askPack(who);
 }
@@ -1067,10 +1138,10 @@ async function onImage(who, msg) {
   const h = freshHalf(who.jid);
   if (h.image) rmSync(h.image, { force: true }); // صورة جديدة مكان القديمة
   h.image = `${base}.webp`;
-  return joinHalves(who, h);
+  return joinHalves(who, h, msg);
 }
 
-async function onAudio(who, audio) {
+async function onAudio(who, audio, msg) {
   const edit = soundEdits.get(who.jid);
   if (edit && Date.now() - edit.at > HALF_MS) soundEdits.delete(who.jid);
   if (who.admin && soundEdits.has(who.jid)) return replaceSound(who, audio);
@@ -1092,7 +1163,7 @@ async function onAudio(who, audio) {
   const h = freshHalf(who.jid);
   if (h.voice) rmSync(h.voice.ogg, { force: true });
   h.voice = { ogg, ...info };
-  return joinHalves(who, h);
+  return joinHalves(who, h, msg);
 }
 
 // /soundrename: الصوت الجديد وصل، يتحط مكان صوت الستيكر
@@ -1146,6 +1217,14 @@ async function onText(who, raw) {
   }
   if (who.admin && text.startsWith('/')) return adminCommand(who, text);
 
+  // خلص بعت الفيديوهات: نسأله على الباكج
+  if (pendingCount(who.jid) && /^(تمام|تم|خلاص|خلصت|done|ok|okay|اوك|أوك|اوكي|أوكي|👍)$/i.test(text)) {
+    clearTimeout(askTimers.get(who.jid));
+    askTimers.delete(who.jid);
+    pendings.get(who.jid).asked = true;
+    return showChoosePack(who);
+  }
+
   // رقم من القائمة، أو اسم الزرار نفسه
   const current = menus.get(who.jid);
   const options = current?.options || [];
@@ -1194,7 +1273,7 @@ async function onMessage(msg) {
     if (video) await onVideo(who, { msg, caption: video.caption, fileLength: video.fileLength });
     else if (sticker) await onSticker(who, msg, sticker);
     else if (image) await onImage(who, msg);
-    else if (audio) await onAudio(who, audio);
+    else if (audio) await onAudio(who, audio, msg);
     else if (choice?.id) await act(who, choice.id);
     else if (choice?.unknownVote) {
       // مش عارفين اختار إيه: نبعتله نفس الاختيارات بالأرقام

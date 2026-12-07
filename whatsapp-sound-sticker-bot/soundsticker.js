@@ -65,6 +65,9 @@ export async function probe(input) {
 
 const t = (n) => n.toFixed(3);
 
+// أطول مدة للصورة المتحركة في الستيكر (الصوت ممكن يكون أطول)
+const ANIM_SECONDS = 10;
+
 async function makeOgg(input, start, dur, out) {
   for (const [kbps, app] of [[48, 'audio'], [32, 'audio'], [24, 'audio'], [16, 'voip']]) {
     await run(FFMPEG, [
@@ -268,7 +271,14 @@ export async function buildSoundSticker(input, { start = 0, duration, outBase, p
   const oggPath = `${outBase}.ogg`;
   const webpPath = `${outBase}.webp`;
   await makeOgg(input, s, dur, oggPath);
-  await makeWebp(input, s, dur, webpPath);
+  // الصوت بياخد المدة كلها (لحد دقيقة)، لكن الصورة المتحركة بتاخد أول ANIM_SECONDS بس
+  // وبتلف مع الصوت، علشان الستيكر يفضل في حجم واتساب يقبله
+  try {
+    await makeWebp(input, s, Math.min(dur, ANIM_SECONDS), webpPath);
+  } catch (e) {
+    if (Math.min(dur, ANIM_SECONDS) <= 4) throw e;
+    await makeWebp(input, s, 4, webpPath);
+  }
 
   const ogg = await readFile(oggPath);
   const soundSha = createHash('sha256').update(ogg).digest('base64');
@@ -288,7 +298,7 @@ export async function buildSoundSticker(input, { start = 0, duration, outBase, p
  * The sound of a sticker someone sent: keep it if it's already Ogg/Opus that WhatsApp
  * takes, otherwise convert it. Writes `oggPath` and returns { seconds, waveform }.
  */
-export async function importSound(input, oggPath, { mimetype = '', seconds, waveform: wave, maxSeconds = 30 } = {}) {
+export async function importSound(input, oggPath, { mimetype = '', seconds, waveform: wave, maxSeconds = 60 } = {}) {
   const short = !seconds || Number(seconds) <= maxSeconds;
   if (/ogg/i.test(mimetype) && /opus/i.test(mimetype) && input.length <= MAX_OGG_BYTES && short) {
     await writeFile(oggPath, input);
