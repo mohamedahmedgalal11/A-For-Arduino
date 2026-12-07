@@ -31,7 +31,7 @@ import {
 import { PACK_MAX, STICKER_MAX_BYTES, makeStickerPack, packSupported, sendStickerPack } from './stickerpack.js';
 
 // ======================= الإعدادات =======================
-const VERSION = '15'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
+const VERSION = '16'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
 const BOT_NAME = process.env.BOT_NAME || 'ستيكر صوت';
 // الاسم الثابت اللي بيظهر تحت الستيكر في واتساب: «الاسم • اسم الباكج»
 // بيتكتب في texts.js، ومحدش يقدر يغيّره غير الأدمن بأمر /stickername
@@ -570,17 +570,18 @@ async function sendAsPack(who, pid, all) {
 }
 
 // /packtest: نفس الستيكرات بكذا شكل، علشان نعرف أنهي شكل الموبايل بيعرض ستيكراته
+// كل تجربة بتحط الصوت جوه الباكدج بشكل مختلف
 const PACK_TESTS = [
-  { n: 1, opts: { sound: false }, what: 'من غير صوت' },
-  { n: 2, opts: { sound: true }, what: 'بالصوت' },
-  { n: 3, opts: { sound: false, contentsJson: true }, what: 'من غير صوت + contents.json' },
-  { n: 4, opts: { sound: false, tray: 'png', thumb: false }, what: 'من غير صوت + أيقونة png' },
-  { n: 5, opts: { sound: true, contentsJson: true }, what: 'بالصوت + contents.json' },
+  { n: 1, opts: { sound: true }, what: 'صوت 1' },
+  { n: 2, opts: { sound: true, audioName: 'same' }, what: 'صوت 2' },
+  { n: 3, opts: { sound: true, audioMime: 'audio/ogg' }, what: 'صوت 3' },
+  { n: 4, opts: { sound: true, audioExt: 'opus', audioMime: 'audio/opus' }, what: 'صوت 4' },
+  { n: 5, opts: { sound: true, audioName: 'same', audioExt: 'opus' }, what: 'صوت 5' },
+  { n: 6, opts: { sound: true, contentsJson: true }, what: 'صوت 6' },
 ];
 async function packTest(who) {
   if (!PACKS_OK) return say(who.jid, T.packsBrokenCmd);
-  const animated = db.stickers().filter((s) => s.animated !== false && s.sound !== false).slice(0, 3);
-  const list = animated.length ? animated : db.stickers().slice(0, 3);
+  const list = db.stickers().filter((s) => s.animated !== false && s.sound !== false).slice(0, 3);
   if (!list.length) return say(who.jid, T.admEmpty);
   await say(who.jid, T.packTestIntro);
   for (const t of PACK_TESTS) {
@@ -1075,11 +1076,6 @@ async function onSticker(who, msg, sticker) {
     return askPack(who);
   }
   const audio = soundOf(sticker);
-  if (!audio) {
-    // المعرض للستيكرات اللي بصوت بس
-    await say(who.jid, T.needSound);
-    return askPack(who);
-  }
   const base = join(TMP, randomUUID());
   const item = { kind: 'sticker', webp: `${base}.webp` };
   try {

@@ -194,6 +194,7 @@ function installAudioField() {
 export async function makeStickerPack(sock, {
   name, publisher, description = '', stickers, logger, emoji = '🔊',
   sound = true, contentsJson = false, tray: trayType = 'webp', thumb: withThumb = true,
+  audioName: audioNaming = 'sha', audioExt = 'ogg', audioMime = AUDIO_MIME,
 }) {
   const list = stickers.filter((s) => s.webp?.length && s.webp.length <= STICKER_MAX_BYTES).slice(0, PACK_MAX);
   if (!list.length) throw new Error('no stickers for the pack');
@@ -208,11 +209,12 @@ export async function makeStickerPack(sock, {
   for (const [fileName, s] of files) {
     if (!sound || !s.ogg?.length) continue;
     installAudioField();
-    const audioName = fileNameOf(s.ogg, 'ogg');
+    // sha = اسم الصوت من البصمة بتاعته، same = نفس اسم الستيكر بامتداد الصوت
+    const audioName = audioNaming === 'same' ? fileName.replace(/\.webp$/, `.${audioExt}`) : fileNameOf(s.ogg, audioExt);
     soundOfFile.set(fileName, {
       fileName: audioName,
       fileSha256: createHash('sha256').update(s.ogg).digest(),
-      mimetype: AUDIO_MIME,
+      mimetype: audioMime,
       waveform: s.waveform,
     });
     sounds.push({ name: audioName, data: s.ogg });
