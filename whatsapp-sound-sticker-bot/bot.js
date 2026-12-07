@@ -30,7 +30,7 @@ import {
 } from './soundsticker.js';
 
 // ======================= الإعدادات =======================
-const VERSION = '19.1'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
+const VERSION = '19.2'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
 const BOT_NAME = process.env.BOT_NAME || 'ستيكر صوت';
 // الاسم الثابت اللي بيظهر تحت الستيكر في واتساب: «الاسم • اسم الباكج»
 // بيتكتب في texts.js، ومحدش يقدر يغيّره غير الأدمن بأمر /stickername
@@ -469,12 +469,17 @@ async function showChoosePack(who, page = 0) {
     ? fill(T.choosePackOne, { no: next, done: p.choices?.size || 0, total })
     : n > 1 ? fill(T.choosePackMany, { n }) : T.choosePack;
   // سؤال رقم معين: Reply على الفيديو بتاعه
-  quoteMsg = next != null && total > 1 ? p.items.find((it) => it.no === next)?.msg || null : null;
-  try {
-    await menu(who, body, paged(items, page, 'gop', [{ id: 'cancel', title: B.cancel }]));
-  } finally {
-    quoteMsg = null;
+  // الرسالة نص عادي Reply على الفيديو (الـ Reply على الاستطلاع نفسه ممكن ما يظهرش)، وتحتها قائمة الباكجات
+  const target = next != null && total > 1 ? p.items.find((it) => it.no === next)?.msg : null;
+  if (target && page === 0) {
+    try {
+      keep(await sock.sendMessage(who.jid, { text: body }, { quoted: target }));
+    } catch {
+      await say(who.jid, body);
+    }
+    return menu(who, T.pickPack, paged(items, page, 'gop', [{ id: 'cancel', title: B.cancel }]));
   }
+  await menu(who, body, paged(items, page, 'gop', [{ id: 'cancel', title: B.cancel }]));
 }
 
 // بعد ما الفيديو أو الستيكر يوصل: نسأله ينشره في أنهي باكج
