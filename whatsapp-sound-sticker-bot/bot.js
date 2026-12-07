@@ -28,9 +28,10 @@ import { ALL_PACKS, B, STICKER_LABEL, T, fill } from './texts.js';
 import {
   buildSoundSticker, checkFfmpeg, importSound, labelSticker, probe, sendSoundSticker, soundOf, webpInfo,
 } from './soundsticker.js';
+import { PACK_MAX, STICKER_MAX_BYTES, makeStickerPack, packSupported, sendStickerPack } from './stickerpack.js';
 
 // ======================= الإعدادات =======================
-const VERSION = '8'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
+const VERSION = '9'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
 const BOT_NAME = process.env.BOT_NAME || 'ستيكر صوت';
 // الاسم الثابت اللي بيظهر تحت الستيكر في واتساب: «الاسم • اسم الباكج»
 // بيتكتب في texts.js، ومحدش يقدر يغيّره غير الأدمن بأمر /stickername
@@ -44,6 +45,8 @@ const AUTH_DIR = process.env.AUTH_DIR || './auth';
 const PAGE = 5; // كام ستيكر يتبعت في المرة الواحدة في المعرض
 const PER_LIST = 7; // كام اختيار في القائمة الواحدة (+ السابق والتالي والرجوع = 10)
 const MAX_BATCH = 20; // أقصى عدد فيديوهات أو ستيكرات تتبعت مرة واحدة قبل ما يختار الباكج
+// بعد آخر ستيكر أو فيديو بيستنى كده قبل ما يسأل عن الباكج (علشان لو بيبعت كذا واحد ورا بعض)
+const ASK_WAIT_MS = Number(process.env.ASK_WAIT_MS) || 5000;
 const OFFLINE_HOURS = 24; // الرسايل اللي وصلت والبوت مقفول، بيرد عليها لما يشتغل لو عمرها أقل من كده
 
 const db = new DB(DATA_DIR);
@@ -195,6 +198,8 @@ function parseCaption(caption = '') {
 }
 
 function dropPending(jid) {
+  clearTimeout(askTimers.get(jid));
+  askTimers.delete(jid);
   for (const it of pendings.get(jid)?.items || []) {
     for (const f of [it.path, it.webp, it.ogg]) if (f) rmSync(f, { force: true });
   }
@@ -405,8 +410,18 @@ async function showChoosePack(who, page = 0) {
 
 // بعد ما الفيديو أو الستيكر يوصل: نسأله ينشره في أنهي باكج
 // (لو بعت كذا واحد ورا بعض بنسأله مرة واحدة بعد آخر واحد)
-async function askPack(who) {
-  if (!pendingCount(who.jid) || moreMediaComing(who.jid)) return;
+// بنستنى ASK_WAIT_MS من غير ما يوصل حاجة جديدة، وبعدين نسأل مرة واحدة
+const askTimers = new Map(); // jid -> timer
+function askPack(who) {
+  clearTimeout(askTimers.get(who.jid));
+  if (!pendingCount(who.jid)) return askTimers.delete(who.jid);
+  askTimers.set(who.jid, setTimeout(() => {
+    askTimers.delete(who.jid);
+    inOrder(who.jid, false, () => askPackNow(who));
+  }, ASK_WAIT_MS));
+}
+async function askPackNow(who) {
+  if (!pendingCount(who.jid) || moreMediaComing(who.jid) || askTimers.has(who.jid)) return;
   if (!db.packs().length) return publish(who, MISC_ID);
   await showChoosePack(who);
 }
@@ -423,11 +438,16 @@ async function showGallery(who, page = 0) {
   await menu(who, T.gallery, paged(items, page, 'gal', [{ id: 'home', title: B.home }]));
 }
 
-async function showPack(who, pid, offset = 0) {
+// one = ستيكر ستيكر بالصوت. من غيرها: الباكج بيتبعت باكدج واحد يتضاف مرة واحدة
+async function showPack(who, pid, offset = 0, one = false) {
   const all = db.stickers(pid === 'all' ? undefined : pid);
   const nav = [{ id: 'gal', title: B.back }, { id: 'home', title: B.home }];
   if (!all.length) return menu(who, T.packEmpty, nav);
   if (offset >= all.length) offset = 0;
+  if (!one && offset === 0 && packsOn() && (await sendAsPack(who, pid, all))) {
+    const options = [{ id: `pk1:${pid}:0`, title: B.oneByOne }, ...nav];
+    return menu(who, all.length > PACK_MAX ? fill(T.packSentMany, { n: Math.ceil(all.length / PACK_MAX) }) : T.packSent, options);
+  }
 
   const page = all.slice(offset, offset + PAGE);
   const packName = pid === 'all' ? ALL_PACKS : db.packName(pid);
@@ -435,8 +455,46 @@ async function showPack(who, pid, offset = 0) {
   await sendStickers(who, page, { info: who.admin });
   if (who.admin) nav.unshift({ id: `adm:pick:${pid}:${offset}`, title: B.delPick });
   const left = all.length - offset - PAGE;
-  if (left > 0) nav.unshift({ id: `pk:${pid}:${offset + PAGE}`, title: fill(B.more, { n: Math.min(PAGE, left) }) });
+  if (left > 0) nav.unshift({ id: `pk1:${pid}:${offset + PAGE}`, title: fill(B.more, { n: Math.min(PAGE, left) }) });
   await menu(who, left > 0 ? fill(T.moreLeft, { n: left }) : T.allShown, nav);
+}
+
+// ---------- الباكج كباكدج واتساب واحد (كل الستيكرات تتضاف بدوسة واحدة)
+const packsOn = () => db.setting('stickerPacks', true) && PACKS_OK;
+const PACKS_OK = packSupported();
+const packCache = new Map(); // نفس الستيكرات = نفس الباكدج، مش بنرفعه تاني لمدة 12 ساعة
+const PACK_CACHE_MS = 12 * 60 * 60 * 1000;
+
+async function packFor(pid, list, part, parts) {
+  const name = (pid === 'all' ? ALL_PACKS : db.packName(pid)) + (parts > 1 ? ` ${part}` : '');
+  const key = [pid, part, stickerName(), name, ...list.map((s) => s.id)].join(':');
+  const hit = packCache.get(key);
+  if (hit && Date.now() - hit.at < PACK_CACHE_MS) return hit.pack;
+  const stickers = [];
+  for (const s of list) {
+    // الصوت مش بيتحط جوه الباكدج (واتساب ما عندوش مكان ليه هناك)
+    const webp = labelSticker(readFileSync(db.file(s.id, 'webp')), null, { name: stickerName(), publisher: name });
+    if (webp.length <= STICKER_MAX_BYTES) stickers.push({ webp, animated: s.animated !== false });
+  }
+  const pack = await makeStickerPack(sock, { name, publisher: stickerName(), stickers, logger });
+  packCache.set(key, { pack, at: Date.now() });
+  return pack;
+}
+
+// بيرجّع true لو الباكدج اتبعت، ولو حصلت مشكلة بيرجّع false فبيتبعتوا واحد واحد زي الأول
+async function sendAsPack(who, pid, all) {
+  const parts = Math.ceil(all.length / PACK_MAX);
+  try {
+    for (let i = 0; i < parts; i++) {
+      const pack = await packFor(pid, all.slice(i * PACK_MAX, (i + 1) * PACK_MAX), i + 1, parts);
+      keep(await sendStickerPack(sock, who.jid, pack));
+    }
+    console.log(`📦 باكدج ${pid === 'all' ? ALL_PACKS : db.packName(pid)} (${all.length}) اتبعت لـ ${who.name}`);
+    return true;
+  } catch (e) {
+    console.error('❌ الباكدج ما اتبعتش، هيتبعتوا واحد واحد:', e.message);
+    return false;
+  }
 }
 
 const stickerInfo = (s) =>
@@ -484,29 +542,36 @@ async function publish(who, pid) {
     return showCreate(who);
   }
   pendings.delete(who.jid);
+  clearTimeout(askTimers.get(who.jid));
+  askTimers.delete(who.jid);
   menus.delete(who.jid);
   const { items } = pending;
   await say(who.jid, items.length > 1 ? fill(T.workingMany, { n: items.length }) : T.working);
   const done = [];
+  const made = []; // اللي اتعملوا من فيديو: دول بس اللي بيتبعتوا لصاحبهم
   for (const item of items) {
     const s = await addToGallery(who, pid, item);
     if (s) done.push(s);
+    if (s && item.kind === 'video') made.push(s);
   }
   if (!done.length) return;
-  // اتنشروا في المعرض الأول، ودلوقتي بيوصلوا لصاحبهم
-  for (const s of done) {
+  // الستيكرات اللي هو بعتها عنده أصلاً، فمش بنرجّعهاله. اللي اتعملوا من فيديو بيوصلوله
+  for (const s of made) {
     try {
       await deliver(who.jid, s);
     } catch (e) {
       console.error('❌ send failed:', e.message);
       await say(who.jid, T.sendFailed);
     }
-    if (done.length > 1) await sleep(700);
+    if (made.length > 1) await sleep(700);
   }
   const pack = db.packName(pid);
+  const added = done.length - made.length;
   let body;
-  if (done.length > 1) body = fill(T.publishedMany, { n: done.length, pack });
-  else body = fill(done[0].sound === false ? T.publishedSilent : T.published, { pack });
+  if (!made.length) body = fill(done.length > 1 ? T.added : T.addedOne, { n: done.length, pack });
+  else if (done.length > 1) body = fill(T.publishedMany, { n: done.length, pack });
+  else body = fill(T.published, { pack });
+  if (made.length && added) body += '\n' + fill(T.addedToo, { n: added });
   await menu(who, body, [
     { id: 'gal', title: B.galleryShort },
     { id: 'new', title: B.newSticker },
@@ -601,6 +666,7 @@ async function act(who, id) {
         { id: 'home', title: B.home },
       ], { step: 'create' });
     case 'pk': return showPack(who, x === 'all' ? 'all' : Number(x), Number(y) || 0);
+    case 'pk1': return showPack(who, x === 'all' ? 'all' : Number(x), Number(y) || 0, true);
     case 'go': return publish(who, Number(x));
     case 'gop': return showChoosePack(who, Number(x) || 0);
     case 'cancel':
@@ -730,8 +796,16 @@ async function adminAct(who, action, p1, p2) {
       const list = db.menuPacks().map((p) => `• ${p.name} (${db.count(p.id)})`).join('\n');
       return menu(who, fill(T.packsInfo, { list }), [{ id: 'adm', title: B.admBack }, { id: 'home', title: B.home }]);
     }
+    case 'packmode':
+      db.setSetting('stickerPacks', !db.setting('stickerPacks', true));
+      return adminAct(who, 'settings');
     case 'settings':
-      return menu(who, fill(T.settings, { label: stickerName(), mode: MODE_NAMES[buttonsMode()] }), [
+      return menu(who, fill(T.settings, {
+        label: stickerName(),
+        mode: MODE_NAMES[buttonsMode()],
+        packs: !PACKS_OK ? T.packsBroken : packsOn() ? T.packsOn : T.packsOff,
+      }), [
+        { id: 'adm:packmode', title: packsOn() ? B.packsTurnOff : B.packsTurnOn },
         { id: 'adm', title: B.admBack },
         { id: 'home', title: B.home },
       ]);
@@ -766,6 +840,11 @@ async function adminCommand(who, text) {
     case '/packs': {
       const list = db.menuPacks().map((p) => `• ${p.name} (${db.count(p.id)})`).join('\n');
       return say(who.jid, `📦 *الباكجات:*\n${list}\n\nكل الستيكرات: ${db.count()}`);
+    }
+    case '/stickerpack': {
+      const on = { on: true, off: false }[arg.toLowerCase()];
+      if (on !== undefined) db.setSetting('stickerPacks', on);
+      return adminAct(who, 'settings');
     }
     case '/stickername': {
       if (!arg) {
@@ -804,6 +883,7 @@ async function adminCommand(who, text) {
           '/addpack اسم، اسم تاني\n/delpack اسم\n/renamepack القديم = الجديد\n/packs\n' +
           '/buttons ← شكل الاختيارات (تصويت، أزرار، قائمة، أرقام)\n' +
           '/stickername الاسم ← اللي بيظهر تحت الستيكر\n' +
+          '/stickerpack on أو off ← المعرض يبعت الباكج باكدج واحد ولا ستيكر ستيكر\n' +
           'امسح رقم ← تمسح أي ستيكر',
       );
   }

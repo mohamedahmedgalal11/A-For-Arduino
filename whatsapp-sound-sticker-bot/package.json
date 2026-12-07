@@ -5,9 +5,12 @@
   "description": "WhatsApp bot that turns videos into sound stickers and keeps a gallery of sticker packs",
   "type": "module",
   "main": "bot.js",
-  "engines": { "node": ">=22.9.0" },
+  "engines": {
+    "node": ">=22.9.0"
+  },
   "scripts": {
-    "start": "node --env-file-if-exists=.env bot.js"
+    "start": "node --env-file-if-exists=.env bot.js",
+    "postinstall": "node patch-baileys.js"
   },
   "dependencies": {
     "@whiskeysockets/baileys": "7.0.1",
