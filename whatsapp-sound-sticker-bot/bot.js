@@ -31,7 +31,7 @@ import {
 import { PACK_MAX, STICKER_MAX_BYTES, makeStickerPack, packSupported, sendStickerPack } from './stickerpack.js';
 
 // ======================= الإعدادات =======================
-const VERSION = '12'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
+const VERSION = '13'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
 const BOT_NAME = process.env.BOT_NAME || 'ستيكر صوت';
 // الاسم الثابت اللي بيظهر تحت الستيكر في واتساب: «الاسم • اسم الباكج»
 // بيتكتب في texts.js، ومحدش يقدر يغيّره غير الأدمن بأمر /stickername
@@ -483,10 +483,20 @@ async function showPack(who, pid, offset = 0, skipPack = false) {
   if (packs) {
     return menu(who, fill(T.packSent, { pack: packName, count: all.length, what: packs > 1 ? T.thePacks : T.thePack }), nav);
   }
+  if (who.admin) {
+    // الأدمن: كل شخص لوحده (باكدج للي عامل كذا ستيكر، والستيكر للي عامل واحد)
+    const groups = byCreator(all);
+    if (offset >= groups.length) offset = 0;
+    if (offset === 0) await say(who.jid, fill(T.admPackHeader, { pack: packName, count: all.length, people: groups.length }));
+    await sendCreatorGroups(who, groups.slice(offset, offset + GROUPS_PAGE), pid === 'all' ? '' : packName);
+    nav.unshift({ id: `adm:pick:${pid}:0`, title: B.delPick });
+    const leftG = groups.length - offset - GROUPS_PAGE;
+    if (leftG > 0) nav.unshift({ id: `pk1:${pid}:${offset + GROUPS_PAGE}`, title: fill(B.morePeople, { n: Math.min(GROUPS_PAGE, leftG) }) });
+    return menu(who, leftG > 0 ? fill(T.morePeopleLeft, { n: leftG }) : T.allShown, nav);
+  }
   const page = all.slice(offset, offset + GALLERY_PAGE);
   if (offset === 0) await say(who.jid, fill(T.packHeader, { pack: packName, count: all.length }));
-  await sendStickers(who, page, { info: who.admin });
-  if (who.admin) nav.unshift({ id: `adm:pick:${pid}:${offset}`, title: B.delPick });
+  await sendStickers(who, page);
   const left = all.length - offset - GALLERY_PAGE;
   if (left > 0) nav.unshift({ id: `pk1:${pid}:${offset + GALLERY_PAGE}`, title: fill(B.more, { n: Math.min(GALLERY_PAGE, left) }) });
   await menu(who, left > 0 ? fill(T.moreLeft, { n: left }) : T.allShown, nav);
@@ -500,8 +510,10 @@ const packCache = new Map(); // نفس الستيكرات = نفس الباكد�
 const PACK_CACHE_MS = 12 * 60 * 60 * 1000;
 
 async function packFor(pid, list, part, parts) {
-  const name = (pid === 'all' ? ALL_PACKS : db.packName(pid)) + (parts > 1 ? ` ${part}` : '');
-  const key = [pid, part, stickerName(), name, ...list.map((s) => s.id)].join(':');
+  return buildPack((pid === 'all' ? ALL_PACKS : db.packName(pid)) + (parts > 1 ? ` ${part}` : ''), list);
+}
+async function buildPack(name, list) {
+  const key = [stickerName(), name, ...list.map((s) => s.id)].join(':');
   const hit = packCache.get(key);
   if (hit && Date.now() - hit.at < PACK_CACHE_MS) return hit.pack;
   const stickers = [];
@@ -534,16 +546,58 @@ async function sendAsPack(who, pid, all) {
 const stickerInfo = (s) =>
   fill(T.stickerInfo, { n: db.num(s), pack: db.packName(s.pack), date: dateOf(s), creator: creatorLine(s) });
 
-// يبعت ستيكرات، وللأدمن: قبل كل ستيكر رقمه واسم ورقم اللي عمله
+// يبعت ستيكرات، وللأدمن: تحت كل ستيكر رقمه واسم ورقم اللي عمله
 async function sendStickers(who, list, { info = false } = {}) {
   if (info) await resolvePhones(list);
   for (const s of list) {
     try {
-      if (info) await say(who.jid, stickerInfo(s));
       await deliver(who.jid, s);
     } catch (e) {
       console.error(`❌ ستيكر ${db.num(s)} ما اتبعتش:`, e.message);
     }
+    if (info) await say(who.jid, stickerInfo(s));
+    await sleep(700);
+  }
+}
+
+// ---------- للأدمن: الستيكرات متجمّعة حسب اللي عملها
+// اللي عامل أكتر من ستيكر ← باكدج واحد فيه ستيكراته، وتحته اسمه ورقمه وأرقام ستيكراته
+// اللي عامل ستيكر واحد ← الستيكر نفسه (بالصوت)، وتحته اسمه ورقمه
+const GROUPS_PAGE = 8; // كام شخص في المرة
+function byCreator(list) {
+  const groups = new Map();
+  for (const s of list) {
+    const k = s.owner || s.ownerName || '?';
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(s);
+  }
+  return [...groups.values()];
+}
+const numsOf = (list) => list.map((s) => db.num(s)).join('، ');
+
+async function sendCreatorGroups(who, groups, packLabel) {
+  await resolvePhones(groups.flat());
+  for (const g of groups) {
+    const s0 = g[0];
+    let sent = false;
+    if (g.length > 1 && PACKS_OK) {
+      try {
+        for (let i = 0; i < g.length; i += PACK_MAX) {
+          const part = g.length > PACK_MAX ? ` ${i / PACK_MAX + 1}` : '';
+          const name = `${s0.ownerName || '؟'}${packLabel ? ` · ${packLabel}` : ''}${part}`.slice(0, 120);
+          keep(await sendStickerPack(sock, who.jid, await buildPack(name, g.slice(i, i + PACK_MAX))));
+        }
+        sent = true;
+      } catch (e) {
+        console.error('❌ باكدج الأدمن ما اتبعتش، هيتبعتوا واحد واحد:', e.message);
+      }
+    }
+    if (!sent) {
+      await sendStickers(who, g, { info: true });
+      continue;
+    }
+    const packs = [...new Set(g.map((s) => db.packName(s.pack)))].join('، ');
+    await say(who.jid, fill(T.creatorPack, { creator: creatorLine(s0), count: g.length, pack: packs, nums: numsOf(g) }));
     await sleep(700);
   }
 }
@@ -752,15 +806,15 @@ async function showAdmin(who) {
 async function showAllStickers(who, offset = 0) {
   const all = db.stickers();
   if (!all.length) return menu(who, T.admEmpty, [{ id: 'adm', title: B.admBack }, { id: 'home', title: B.home }]);
-  if (offset >= all.length) offset = 0;
-  const page = all.slice(offset, offset + PAGE);
-  if (offset === 0) await say(who.jid, fill(T.admList, { count: all.length }));
-  await sendStickers(who, page, { info: true });
-  const left = all.length - offset - PAGE;
+  const groups = byCreator(all);
+  if (offset >= groups.length) offset = 0;
+  if (offset === 0) await say(who.jid, fill(T.admList, { count: all.length, people: groups.length }));
+  await sendCreatorGroups(who, groups.slice(offset, offset + GROUPS_PAGE), '');
+  const left = groups.length - offset - GROUPS_PAGE;
   const options = [];
-  if (left > 0) options.push({ id: `adm:list:${offset + PAGE}`, title: fill(B.more, { n: Math.min(PAGE, left) }) });
-  options.push({ id: `adm:pick:all:${offset}`, title: B.delPick }, { id: 'adm', title: B.admBack });
-  await menu(who, left > 0 ? fill(T.moreLeft, { n: left }) : T.allShown, options);
+  if (left > 0) options.push({ id: `adm:list:${offset + GROUPS_PAGE}`, title: fill(B.morePeople, { n: Math.min(GROUPS_PAGE, left) }) });
+  options.push({ id: 'adm:pick:all:0', title: B.delPick }, { id: 'adm', title: B.admBack });
+  await menu(who, left > 0 ? fill(T.morePeopleLeft, { n: left }) : T.allShown, options);
 }
 
 // يختار ستيكر يمسحه (من الليستة، أو من الباكج اللي بيتفرج عليه)
@@ -769,6 +823,7 @@ async function pickDelete(who, src, offset = 0) {
   if (!all.length) return menu(who, T.admEmpty, [{ id: 'adm', title: B.admBack }, { id: 'home', title: B.home }]);
   if (offset >= all.length) offset = 0;
   const page = all.slice(offset, offset + PAGE);
+  await sendStickers(who, page, { info: true }); // كل ستيكر وتحته اسم ورقم اللي عمله
   const options = page.map((s) => ({ id: `adm:ask:${s.id}`, title: `🆔 ${db.num(s)} · ${s.ownerName}`.slice(0, 60) }));
   const left = all.length - offset - PAGE;
   if (left > 0) options.push({ id: `adm:pick:${src}:${offset + PAGE}`, title: fill(B.more, { n: Math.min(PAGE, left) }) });

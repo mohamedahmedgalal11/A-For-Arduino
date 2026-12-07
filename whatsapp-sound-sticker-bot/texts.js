@@ -24,6 +24,7 @@ export const B = {
   home: '🏠 القائمة الرئيسية',
   back: '🔙 رجوع للأقسام',
   more: '➕ كمان {n}',
+  morePeople: '➕ كمان {n} أشخاص',
   finish: '✅ إنهاء',
   packsTurnOn: '📦 باكدج واحد (من غير صوت)',
   packsTurnOff: '🔊 رجّعها بالصوت',
@@ -135,8 +136,15 @@ export const T = {
     '👥 اللي عملوا ستيكرات: *{people}*\n' +
     '📦 الباكجات: *{packs}*\n\n' +
     'اختار 👇',
-  admList: '📋 *كل الستيكرات*: {count} ستيكر\nفوق كل ستيكر رقمه واسم ورقم اللي عمله 👇',
-  stickerInfo: '🆔 *{n}* · {pack} · {date}\n{creator} 👇',
+  admList:
+    '📋 *كل الستيكرات*: {count} ستيكر من {people} شخص\n' +
+    'اللي عامل كذا ستيكر هيوصلك باكدج بستيكراته، واللي عامل ستيكر واحد هيوصلك الستيكر، وتحت كل واحد اسمه ورقمه 👇',
+  admPackHeader:
+    '📦 *{pack}*: {count} ستيكر من {people} شخص\n' +
+    'اللي عامل كذا ستيكر هيوصلك باكدج بستيكراته، واللي عامل ستيكر واحد هيوصلك الستيكر، وتحت كل واحد اسمه ورقمه 👇',
+  stickerInfo: '👆 🆔 *{n}* · {pack} · {date}\n{creator}',
+  creatorPack: '👆 {creator}\n📦 {count} ستيكر · {pack}\n🆔 أرقامهم: {nums}',
+  morePeopleLeft: '👆 فاضل {n} أشخاص تانيين',
   admEmpty: '📭 مفيش ستيكرات لسه.',
   delPickQ: '🗑 تمسح أنهي ستيكر؟',
   delAsk: '🗑 تمسح الستيكر ده؟ 👆\n\n🆔 *{n}* · {pack}\n{creator}',
