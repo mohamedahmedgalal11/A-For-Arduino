@@ -30,7 +30,7 @@ import {
 } from './soundsticker.js';
 
 // ======================= الإعدادات =======================
-const VERSION = '19.7'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
+const VERSION = '19.8'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
 const BOT_NAME = process.env.BOT_NAME || 'ستيكر صوت';
 // الاسم الثابت اللي بيظهر تحت الستيكر في واتساب: «الاسم • اسم الباكج»
 // بيتكتب في texts.js، ومحدش يقدر يغيّره غير الأدمن بأمر /stickername
@@ -1284,7 +1284,8 @@ async function onMessage(msg) {
 
   const content = normalizeMessageContent(msg.message) || {};
   // رسايل النظام وريأكتات وكده: مالهاش رد
-  const IGNORED = ['messageContextInfo', 'senderKeyDistributionMessage', 'protocolMessage', 'reactionMessage', 'keepInChatMessage', 'pinInChatMessage'];
+  // albumMessage: لما يبعت كذا فيديو أو صورة مع بعض، واتساب بيبعت رسالة «ألبوم» الأول من غير فيديو، والفيديوهات بتيجي بعدها
+  const IGNORED = ['messageContextInfo', 'senderKeyDistributionMessage', 'protocolMessage', 'reactionMessage', 'keepInChatMessage', 'pinInChatMessage', 'albumMessage'];
   if (!Object.keys(content).some((k) => !IGNORED.includes(k))) return;
   const who = await identify(msg);
   const video = videoOf(content);
@@ -1321,7 +1322,11 @@ async function onMessage(msg) {
       else await showWelcome(who);
     }
     else if (text) await onText(who, text);
-    else await showWelcome(who);
+    else {
+      // نوع رسالة البوت مش فاهمه: لو هو في نص إنشاء ستيكر ما نقطعهوش برسالة الترحيب
+      console.log(`ℹ️ رسالة من نوع مش معروف: ${Object.keys(content).join(', ')}`);
+      if (!pendingCount(jid) && !askTimers.has(jid)) await showWelcome(who);
+    }
   } catch (e) {
     console.error('❌ error:', e);
     await say(jid, T.failed).catch(() => {});
