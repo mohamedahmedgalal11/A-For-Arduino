@@ -255,6 +255,25 @@ export function readExif(webp) {
 
 // ---------------------------------------------------------------- build
 
+// The part of the video we want, kept inside the video's own length.
+function clip(info, start, duration) {
+  const total = info.duration || duration;
+  const s = Math.min(Math.max(0, start), Math.max(0, total - 0.5));
+  return { s, dur: Math.max(0.5, Math.min(duration, total - s)) };
+}
+
+/**
+ * Only the sound of a video, to put on a photo.
+ * Writes `oggPath` and returns { seconds, waveform }.
+ */
+export async function videoSound(input, oggPath, { start = 0, duration = 60 } = {}) {
+  const info = await probe(input);
+  if (!info.hasAudio) throw Object.assign(new Error('NO_AUDIO'), { code: 'NO_AUDIO' });
+  const { s, dur } = clip(info, start, duration);
+  await makeOgg(input, s, dur, oggPath);
+  return { seconds: Math.max(1, Math.round(dur)), waveform: (await waveform(oggPath)).toString('base64') };
+}
+
 /**
  * Turn a video into the two files a sound sticker needs.
  * Writes `${outBase}.webp` and `${outBase}.ogg` and returns { seconds, waveform }.
@@ -264,9 +283,7 @@ export async function buildSoundSticker(input, { start = 0, duration, outBase, p
   for (const [ok, code] of [[info.hasVideo, 'NO_VIDEO'], [info.hasAudio, 'NO_AUDIO']]) {
     if (!ok) throw Object.assign(new Error(code), { code });
   }
-  const total = info.duration || duration;
-  const s = Math.min(Math.max(0, start), Math.max(0, total - 0.5));
-  const dur = Math.max(0.5, Math.min(duration, total - s));
+  const { s, dur } = clip(info, start, duration);
 
   const oggPath = `${outBase}.ogg`;
   const webpPath = `${outBase}.webp`;

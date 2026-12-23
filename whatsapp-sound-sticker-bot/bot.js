@@ -26,11 +26,11 @@ import { join } from 'node:path';
 import { DB, MISC_ID, plain } from './db.js';
 import { ALL_PACKS, B, STICKER_LABEL, T, fill } from './texts.js';
 import {
-  buildSoundSticker, checkFfmpeg, importSound, labelSticker, makeStillWebp, probe, sendSoundSticker, soundOf, webpInfo,
+  buildSoundSticker, checkFfmpeg, importSound, labelSticker, makeStillWebp, probe, sendSoundSticker, soundOf, videoSound, webpInfo,
 } from './soundsticker.js';
 
 // ======================= الإعدادات =======================
-const VERSION = '20'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
+const VERSION = '21'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
 const BOT_NAME = process.env.BOT_NAME || 'ستيكر صوت';
 // الاسم الثابت اللي بيظهر تحت الستيكر في واتساب: «الاسم • اسم الباكج»
 // بيتكتب في texts.js، ومحدش يقدر يغيّره غير الأدمن بأمر /stickername
@@ -200,18 +200,31 @@ const creatorLine = (s) => `👤 ${s.ownerName} · ${ownerPhone(s) ? `📞 +${ow
 const dateOf = (s) => new Date(s.created).toLocaleDateString('en-GB', { day: 'numeric', month: 'numeric' });
 
 // "0:05-0:10" -> { start: 5, duration: 5 }   (الكلام التاني مع الفيديو بيتجاهل: اسم الستيكر ثابت)
-function parseCaption(caption = '') {
+function parseCaption(caption = '', max = MAX_SECONDS) {
   const c = toAsciiDigits(caption);
   const toSec = (x) => x.split(':').reduce((acc, part) => acc * 60 + Number(part), 0);
   const m = c.match(/(\d+(?::\d{1,2})?(?:\.\d+)?)\s*[-–—]\s*(\d+(?::\d{1,2})?(?:\.\d+)?)/);
   let start = 0;
-  let duration = MAX_SECONDS;
+  let duration = max;
   if (m) {
     start = toSec(m[1]);
     const end = toSec(m[2]);
-    if (end > start) duration = Math.min(MAX_SECONDS, end - start);
+    if (end > start) duration = Math.min(max, end - start);
   }
   return { start, duration };
+}
+
+// كتب «صوت» تحت الفيديو: عايز صوته بس، علشان يتحط على صورة.
+// العادي: الكلام كله «صوت» أو «الصوت بس» (ومعاها الوقت لو عايز). loose (فيه صورة مستنية صوت): كفاية الكلمة تكون في جملة قصيرة
+const SOUND_WORD = /^(?:[بول]?(?:ال)?(?:صوت(?:ه|و|ها)?|فويس|[اأ]وديو)|sound|audio|voice)$/i;
+function wantsSound(caption, loose = false) {
+  const words = String(caption)
+    .replace(/[\u064B-\u0652\u0640]/g, '') // التشكيل والتطويل
+    .replace(/[^\p{L}]+/gu, ' ')
+    .trim()
+    .split(' ');
+  if (loose) return words.length <= 5 && words.some((w) => SOUND_WORD.test(w));
+  return SOUND_WORD.test(words[0]) && words.slice(1).every((w) => /^(?:بس|فقط|only)$/i.test(w));
 }
 
 function dropPending(jid) {
@@ -236,7 +249,10 @@ async function addPending(who, item, msg) {
   pendings.set(jid, p);
   if (!isMade(item)) return; // ستيكرات معمولة Forward: من غير رد على كل واحد، وبتتنشر كلها مع بعض
   const icon = item.kind === 'video' ? '🎬' : item.imported ? '🔊' : '🖼';
-  const text = fill(T.gotNo, { n: item.no, icon });
+  await replyOn(jid, msg, fill(T.gotNo, { n: item.no, icon }));
+}
+// رسالة Reply على رسالة هو بعتها (ولو ما نفعتش تتبعت عادي)
+async function replyOn(jid, msg, text) {
   try {
     keep(await sock.sendMessage(jid, { text }, msg ? { quoted: msg } : {}));
   } catch {
@@ -481,11 +497,7 @@ async function showChoosePack(who, page = 0) {
   // الرسالة نص عادي Reply على الفيديو (الـ Reply على الاستطلاع نفسه ممكن ما يظهرش)، وتحتها قائمة الباكجات
   const target = next != null && total > 1 ? p.items.find((it) => it.no === next)?.msg : null;
   if (target && page === 0) {
-    try {
-      keep(await sock.sendMessage(who.jid, { text: body }, { quoted: target }));
-    } catch {
-      await say(who.jid, body);
-    }
+    await replyOn(who.jid, target, body);
     return menu(who, fill(T.pickPack, { no: next, done: p.choices?.size || 0, total }), paged(items, page, 'gop', [{ id: 'cancel', title: B.cancel }]));
   }
   await menu(who, body, paged(items, page, 'gop', [{ id: 'cancel', title: B.cancel }]));
@@ -512,18 +524,20 @@ async function askPackNow(who) {
     if (!p.hinted) {
       p.hinted = true;
       // بعد ما يعدي ASK_WAIT_MS من غير حاجة جديدة: نفكّره يبعت «تمام» كـ Reply على آخر حاجة بعتها
-      const text = fill(T.sayDone, { n: pendingNums(who.jid).length });
       const last = [...p.items].reverse().find((it) => it.msg)?.msg;
-      try {
-        if (!last) throw new Error('no msg');
-        keep(await sock.sendMessage(who.jid, { text }, { quoted: last }));
-      } catch {
-        await say(who.jid, text);
-      }
+      await replyOn(who.jid, last, fill(T.sayDone, { n: pendingNums(who.jid).length }));
     }
     return;
   }
   await showChoosePack(who);
+}
+
+// كتب «تمام»: نسأله على الباكج على طول
+function packNow(who) {
+  clearTimeout(askTimers.get(who.jid));
+  askTimers.delete(who.jid);
+  pendings.get(who.jid).asked = true;
+  return showChoosePack(who);
 }
 
 // اختار باكج وعنده كذا حاجة: يكتب أنهي أرقام تتحط فيه
@@ -813,9 +827,11 @@ async function act(who, id) {
     case 'pn': return sendPortion(who, x === 'all' ? 'all' : Number(x), Number(y) || 0, Number(z) || 5);
     case 'go': return choosePack(who, Number(x));
     case 'gop': return showChoosePack(who, Number(x) || 0);
+    case 'vs': return useVideo(who, x);
     case 'cancel':
       dropPending(who.jid);
       dropHalf(who.jid);
+      dropVideoAsk(who.jid);
       await say(who.jid, T.cancelled);
       return showWelcome(who);
     case 'del': return deleteSticker(who, Number(x));
@@ -1069,9 +1085,14 @@ async function adminCommand(who, text) {
 
 // ======================= استقبال الرسايل =======================
 async function onVideo(who, media) {
-  if (pendingCount(who.jid) >= MAX_BATCH) return tooMany(who);
+  const caption = media.caption || '';
+  const photo = photoWaiting(who.jid);
+  // عايز صوت الفيديو بس: يتحط على صورة، أو مكان صوت ستيكر (/soundrename)
+  const editing = editingSound(who);
+  const soundOnly = photo?.soundNext || wantsSound(caption, Boolean(photo) || editing);
+  if (pendingCount(who.jid) >= MAX_BATCH && !(soundOnly && editing)) return tooMany(who);
   const videos = (pendings.get(who.jid)?.items || []).filter((it) => it.kind === 'video').length;
-  if (videos >= MAX_VIDEOS) {
+  if (!soundOnly && videos >= MAX_VIDEOS) {
     await say(who.jid, fill(T.tooManyVideos, { n: MAX_VIDEOS }));
     return askPack(who);
   }
@@ -1084,13 +1105,71 @@ async function onVideo(who, media) {
   const path = join(TMP, `${randomUUID()}.video`);
   writeFileSync(path, buf);
   const info = await probe(path).catch(() => null);
-  if (!info?.hasVideo || !info.hasAudio) {
+  if (!info?.hasAudio || (!info.hasVideo && !soundOnly)) {
     rmSync(path, { force: true });
     await say(who.jid, info?.hasVideo ? T.noAudio : T.noVideo);
     return askPack(who);
   }
-  await addPending(who, { kind: 'video', path, ...parseCaption(media.caption || '') }, media.msg);
-  await askPack(who);
+  const v = { path, caption, msg: media.msg, at: Date.now() };
+  if (soundOnly) return takeSound(who, v);
+  if (photo && !photo.noAsk && !openVideoAsk(who.jid)) {
+    // فيه صورة مستنية صوت، وما كتبش «صوت» تحت الفيديو: نسأله يعمل بيه إيه
+    videoAsks.set(who.jid, v);
+    photo.at = Date.now(); // الصورة تفضل مستنياه لحد ما يرد
+    return askVideoUse(who);
+  }
+  return addVideo(who, v);
+}
+
+// ستيكر من الفيديو نفسه
+async function addVideo(who, v) {
+  await addPending(who, { kind: 'video', path: v.path, ...parseCaption(v.caption) }, v.msg);
+  return askPack(who);
+}
+
+// صوت الفيديو بس: كأنه بعت فويس
+async function takeSound(who, v, edit = editingSound(who)) {
+  const make = (out) => videoSound(v.path, out, parseCaption(v.caption, VOICE_MAX));
+  try {
+    return await (edit ? replaceSound(who, make) : putOnPhoto(who, make, v.msg, true));
+  } finally {
+    rmSync(v.path, { force: true });
+  }
+}
+
+// بعت فيديو وفيه صورة مستنية صوت، ومش عارفين عايز صوته ولا ستيكر منه
+const videoAsks = new Map(); // jid -> { path, caption, msg, at, done? }
+function dropVideoAsk(jid) {
+  const v = videoAsks.get(jid);
+  if (v) rmSync(v.path, { force: true });
+  videoAsks.delete(jid);
+}
+function openVideoAsk(jid) {
+  const v = videoAsks.get(jid);
+  if (v && Date.now() - v.at > HALF_MS) dropVideoAsk(jid);
+  return videoAsks.get(jid);
+}
+// السؤال Reply على الفيديو نفسه، وتحته الاختيارات (زي سؤال الباكج)
+async function askVideoUse(who) {
+  await replyOn(who.jid, videoAsks.get(who.jid).msg, T.videoUse);
+  return menu(who, T.videoUsePick, [
+    { id: 'vs:on', title: B.soundOnPhoto },
+    { id: 'vs:own', title: B.videoItself },
+  ]);
+}
+async function useVideo(who, how) {
+  const v = videoAsks.get(who.jid);
+  if (!v) return say(who.jid, T.videoGone);
+  videoAsks.delete(who.jid);
+  menus.delete(who.jid);
+  if (halves.has(who.jid)) halves.get(who.jid).at = Date.now(); // رد متأخر: الصورة لسه موجودة، فتتحسب
+  if (how === 'on') await takeSound(who, v, false); // على الصورة، مش مكان صوت ستيكر
+  else {
+    const photo = photoWaiting(who.jid);
+    if (photo) photo.noAsk = true; // باقي الفيديوهات ستيكرات على طول، من غير ما نسأله على كل واحد
+    await addVideo(who, v);
+  }
+  if (v.done && pendingCount(who.jid)) return packNow(who); // كان كتب «تمام» قبل ما يرد
 }
 
 // حد بعت ستيكر (بصوت أو من غير): بيتضاف للمعرض زي ما هو
@@ -1153,11 +1232,22 @@ function freshHalf(jid) {
   if (h && Date.now() - h.at > HALF_MS) dropHalf(jid);
   return halves.get(jid) || { at: Date.now() };
 }
+// الصورة اللي مستنية صوت (أو null)
+function photoWaiting(jid) {
+  const h = freshHalf(jid);
+  return h.image ? h : null;
+}
+// /soundrename: الأدمن هيبعت الصوت الجديد لستيكر؟
+function editingSound(who) {
+  const edit = soundEdits.get(who.jid);
+  if (edit && Date.now() - edit.at > HALF_MS) soundEdits.delete(who.jid);
+  return who.admin && soundEdits.has(who.jid);
+}
 async function joinHalves(who, h, msg) {
   if (!h.image || !h.voice) {
     h.at = Date.now();
     halves.set(who.jid, h);
-    return say(who.jid, h.image ? T.needVoice : T.needImage);
+    return say(who.jid, h.image ? T.needVoice : h.voice.fromVideo ? T.needImageVideo : T.needImage);
   }
   halves.delete(who.jid);
   await addPending(who, {
@@ -1170,6 +1260,13 @@ async function joinHalves(who, h, msg) {
     fresh: true, // اتعمل دلوقتي من صورة + فويس، فبيتبعتله زي ستيكر الفيديو
   }, msg);
   console.log(`🖼🎤 ${who.name}: صورة + فويس = ستيكر صوت`);
+  // لو كان فيه فيديو لسه بنسأله عليه: الصورة خدت صوتها خلاص، فالفيديو يبقى ستيكر لوحده
+  const v = openVideoAsk(who.jid);
+  if (v) {
+    videoAsks.delete(who.jid);
+    menus.delete(who.jid);
+    return addVideo(who, v);
+  }
   return askPack(who);
 }
 
@@ -1189,49 +1286,50 @@ async function onImage(who, msg) {
   }
   const h = freshHalf(who.jid);
   if (h.image) rmSync(h.image, { force: true }); // صورة جديدة مكان القديمة
-  h.image = `${base}.webp`;
+  Object.assign(h, { image: `${base}.webp`, noAsk: false, soundNext: false });
+  soundEdits.delete(who.jid); // الصوت الجاي للصورة دي، مش مكان صوت ستيكر من المعرض
   return joinHalves(who, h, msg);
 }
 
 async function onAudio(who, audio, msg) {
-  const edit = soundEdits.get(who.jid);
-  if (edit && Date.now() - edit.at > HALF_MS) soundEdits.delete(who.jid);
-  if (who.admin && soundEdits.has(who.jid)) return replaceSound(who, audio);
+  const make = async (out) => importSound(await downloadSound(audio), out, {
+    mimetype: audio.mimetype,
+    seconds: audio.seconds,
+    waveform: audio.waveform,
+    maxSeconds: VOICE_MAX,
+  });
+  if (editingSound(who)) return replaceSound(who, make);
   if (pendingCount(who.jid) >= MAX_BATCH) return tooMany(who);
+  return putOnPhoto(who, make, msg);
+}
+
+// الصوت (من فويس أو من فيديو) يتحط على الصورة اللي مستنياه، أو يستنى هو الصورة
+// make(out): بتكتب الصوت في ملف وترجّع { seconds, waveform }
+async function putOnPhoto(who, make, msg, fromVideo = false) {
   const ogg = join(TMP, `${randomUUID()}.ogg`);
   let info;
   try {
-    info = await importSound(await downloadSound(audio), ogg, {
-      mimetype: audio.mimetype,
-      seconds: audio.seconds,
-      waveform: audio.waveform,
-      maxSeconds: VOICE_MAX,
-    });
+    info = await make(ogg);
   } catch (e) {
     rmSync(ogg, { force: true });
     console.error('❌ voice failed:', e.message);
-    return say(who.jid, T.soundFailed);
+    return say(who.jid, fromVideo ? T.videoSoundFailed : T.soundFailed);
   }
   const h = freshHalf(who.jid);
   if (h.voice) rmSync(h.voice.ogg, { force: true });
-  h.voice = { ogg, ...info };
+  h.voice = { ogg, ...info, fromVideo };
   return joinHalves(who, h, msg);
 }
 
 // /soundrename: الصوت الجديد وصل، يتحط مكان صوت الستيكر
-async function replaceSound(who, audio) {
+async function replaceSound(who, make) {
   const { id } = soundEdits.get(who.jid);
   soundEdits.delete(who.jid);
   const s = db.get(id);
   if (!s) return say(who.jid, T.notFound);
   const tmp = join(TMP, `${randomUUID()}.ogg`);
   try {
-    const info = await importSound(await downloadSound(audio), tmp, {
-      mimetype: audio.mimetype,
-      seconds: audio.seconds,
-      waveform: audio.waveform,
-      maxSeconds: VOICE_MAX,
-    });
+    const info = await make(tmp);
     renameSync(tmp, db.file(s.id, 'ogg'));
     Object.assign(s, { seconds: info.seconds, waveform: info.waveform, soundSha: sha256(readFileSync(db.file(s.id, 'ogg'))) });
     delete s.sound;
@@ -1283,12 +1381,25 @@ async function onText(who, raw) {
     deleteNum.delete(who.jid);
   }
 
+  // كتب «صوت» لوحدها: نسي يكتبها تحت الفيديو، أو لسه هيبعت الفيديو
+  if (wantsSound(text)) {
+    if (openVideoAsk(who.jid)) return useVideo(who, 'on');
+    const photo = photoWaiting(who.jid);
+    if (photo) {
+      Object.assign(photo, { soundNext: true, at: Date.now() });
+      soundEdits.delete(who.jid);
+      return say(who.jid, T.sendSoundVideo);
+    }
+  }
+
   // خلص بعت الفيديوهات: نسأله على الباكج
-  if (pendingCount(who.jid) && /^(تمام|تم|خلاص|خلصت|done|ok|okay|اوك|أوك|اوكي|أوكي|👍)$/i.test(text)) {
-    clearTimeout(askTimers.get(who.jid));
-    askTimers.delete(who.jid);
-    pendings.get(who.jid).asked = true;
-    return showChoosePack(who);
+  if (/^(تمام|تم|خلاص|خلصت|done|ok|okay|اوك|أوك|اوكي|أوكي|👍)$/i.test(text)) {
+    const v = openVideoAsk(who.jid);
+    if (v) {
+      v.done = true; // لسه فيه فيديو مش عارفين نعمل بيه إيه: نسأله عليه الأول
+      return askVideoUse(who);
+    }
+    if (pendingCount(who.jid)) return packNow(who);
   }
 
   // رقم من القائمة، أو اسم الزرار نفسه
