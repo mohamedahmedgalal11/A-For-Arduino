@@ -30,14 +30,14 @@ import {
 } from './soundsticker.js';
 
 // ======================= الإعدادات =======================
-const VERSION = '19.8'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
+const VERSION = '20'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
 const BOT_NAME = process.env.BOT_NAME || 'ستيكر صوت';
 // الاسم الثابت اللي بيظهر تحت الستيكر في واتساب: «الاسم • اسم الباكج»
 // بيتكتب في texts.js، ومحدش يقدر يغيّره غير الأدمن بأمر /stickername
 const stickerName = () => db.setting('label', STICKER_LABEL);
 // أطول مدة للستيكر (الصوت): دقيقة. الصورة المتحركة بتاخد لحد ANIM_SECONDS وبتتكرر مع الصوت
 const MAX_SECONDS = Math.min(60, Math.max(1, Number(process.env.STICKER_SECONDS) || 60));
-const MAX_VIDEOS = 10; // أقصى عدد فيديوهات تتبعت مرة واحدة
+const MAX_VIDEOS = 20; // أقصى عدد فيديوهات تتبعت مرة واحدة
 const MAX_MB = Number(process.env.MAX_MB) || 64;
 // رقم الأدمن ممكن يتكتب بأي شكل: 01012345678 (محلي بصفر) أو +20 101 234 5678 أو 0020101... أو lid
 function normalizeAdmin(raw) {
@@ -507,7 +507,7 @@ async function askPackNow(who) {
   if (!pendingCount(who.jid) || moreMediaComing(who.jid) || askTimers.has(who.jid)) return;
   if (!db.packs().length) return publish(who, MISC_ID);
   const p = pendings.get(who.jid);
-  if (pendingNums(who.jid).length > 1 && !p.asked) {
+  if (pendingNums(who.jid).length >= 1 && !p.asked) {
     // كذا حاجة: نستناه يقول «تمام» لما يخلص، وبعدها نسأله على الباكج
     if (!p.hinted) {
       p.hinted = true;
@@ -580,7 +580,7 @@ async function showPack(who, pid, offset = 0) {
   const page = list.slice(offset, offset + GALLERY_PAGE);
   if (offset === 0) await say(who.jid, fill(T.packHeader, { pack: packName, count: all.length }));
   await sendStickers(who, page, { info: true });
-  nav.unshift({ id: `adm:pick:${pid}:0`, title: B.delPick });
+  nav.unshift({ id: `adm:delq:${pid}`, title: B.delPick });
   const left = all.length - offset - GALLERY_PAGE;
   if (left > 0) nav.unshift({ id: `pk1:${pid}:${offset + GALLERY_PAGE}`, title: fill(B.more, { n: Math.min(GALLERY_PAGE, left) }) });
   await menu(who, left > 0 ? fill(T.moreLeft, { n: left }) : T.allShown, nav);
@@ -796,6 +796,7 @@ async function deleteSticker(who, id) {
 
 // كل زرار ليه id بيقول هو بيعمل إيه، فحتى الأزرار القديمة بتشتغل
 async function act(who, id) {
+  if (id !== 'adm:delnum') deleteNum.delete(who.jid); // اختار حاجة تانية: مش مستنيين رقم للمسح
   const [a, x, y, z] = String(id).split(':');
   if (a !== 'test' && a !== 'skip') await clearMenu(who.jid); // اختار، فالاختيارات دي خلصت
   switch (a) {
@@ -847,7 +848,7 @@ const owners = () => new Set(db.stickers().map((s) => s.owner)).size;
 async function showAdmin(who) {
   await menu(who, fill(T.admPanel, { stickers: db.count(), people: owners(), packs: db.packs().length }), [
     { id: 'adm:list:0', title: B.admAll },
-    { id: 'adm:pick:all:0', title: B.admDelete },
+    { id: 'adm:delq:all', title: B.admDelete },
     { id: 'adm:wipe', title: B.admWipe },
     { id: 'adm:people', title: B.admPeople },
     { id: 'adm:packs', title: B.admPacks },
@@ -868,7 +869,7 @@ async function showAllStickers(who, offset = 0) {
   const left = list.length - offset - GALLERY_PAGE;
   const options = [];
   if (left > 0) options.push({ id: `adm:list:${offset + GALLERY_PAGE}`, title: fill(B.more, { n: Math.min(GALLERY_PAGE, left) }) });
-  options.push({ id: 'adm:pick:all:0', title: B.delPick }, { id: 'adm', title: B.admBack });
+  options.push({ id: 'adm:delq:all', title: B.delPick }, { id: 'adm', title: B.admBack });
   await menu(who, left > 0 ? fill(T.moreLeft, { n: left }) : T.allShown, options);
 }
 
@@ -886,6 +887,8 @@ async function pickDelete(who, src, offset = 0) {
   await menu(who, T.delPickQ, options);
 }
 
+// الأدمن قال إنه عارف رقم الستيكر: مستنيين يكتب الرقم
+const deleteNum = new Map(); // jid -> وقت السؤال
 async function askDelete(who, id) {
   const s = db.get(id);
   if (!s) return say(who.jid, T.notFound);
@@ -919,6 +922,17 @@ async function showPeople(who) {
 async function adminAct(who, action, p1, p2) {
   switch (action) {
     case 'list': return showAllStickers(who, Number(p1) || 0);
+    case 'delq':
+      // قبل ما نبعت الستيكرات: يمكن هو عارف رقم الستيكر اللي عايز يمسحه
+      deleteNum.delete(who.jid);
+      return menu(who, T.delKnowQ, [
+        { id: 'adm:delnum', title: B.delKnow },
+        { id: `adm:pick:${p1 || 'all'}:0`, title: B.delShow },
+        { id: 'adm', title: B.admBack },
+      ]);
+    case 'delnum':
+      deleteNum.set(who.jid, Date.now());
+      return ask(who, T.delWhichNum);
     case 'pick': return pickDelete(who, p1, Number(p2) || 0);
     case 'ask': return askDelete(who, Number(p1));
     case 'yes':
@@ -1254,6 +1268,20 @@ async function onText(who, raw) {
     return say(who.jid, fill(T.myStickers, { list }));
   }
   if (who.admin && text.startsWith('/')) return adminCommand(who, text);
+
+  // الأدمن بيكتب رقم الستيكر اللي عايز يمسحه
+  if (who.admin && deleteNum.has(who.jid)) {
+    const fresh = Date.now() - deleteNum.get(who.jid) < 10 * 60 * 1000;
+    const n = text.match(/^#?\s*(\d+)$/);
+    if (fresh && n) {
+      deleteNum.delete(who.jid);
+      const st = db.byNum(Number(n[1]));
+      if (st) return askDelete(who, st.id);
+      deleteNum.set(who.jid, Date.now());
+      return say(who.jid, fill(T.delNoNum, { n: n[1], count: db.count() }));
+    }
+    deleteNum.delete(who.jid);
+  }
 
   // خلص بعت الفيديوهات: نسأله على الباكج
   if (pendingCount(who.jid) && /^(تمام|تم|خلاص|خلصت|done|ok|okay|اوك|أوك|اوكي|أوكي|👍)$/i.test(text)) {
