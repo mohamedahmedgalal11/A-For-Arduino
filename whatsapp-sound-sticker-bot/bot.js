@@ -26,11 +26,16 @@ import { join } from 'node:path';
 import { DB, MISC_ID, plain } from './db.js';
 import { ALL_PACKS, B, STICKER_LABEL, T, fill } from './texts.js';
 import {
-  buildSoundSticker, checkFfmpeg, importSound, labelSticker, makeStillWebp, probe, sendSoundSticker, soundOf, videoSound, webpInfo,
+  buildSoundSticker, checkFfmpeg, importSound, labelSticker, makeStillWebp, pictureId, probe, readExif, sendSoundSticker, soundOf,
+  stillToAnimated, videoSound, webpInfo,
 } from './soundsticker.js';
+import {
+  FILE_MAX_BYTES, FORMATS, PACK_MAX, PACK_MAX_BYTES, describePack, formatOf, makeStickerPack, packSupported,
+  rawPack, sendStickerPack, zipNames,
+} from './stickerpack.js';
 
 // ======================= الإعدادات =======================
-const VERSION = '21'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
+const VERSION = '22'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
 const BOT_NAME = process.env.BOT_NAME || 'ستيكر صوت';
 // الاسم الثابت اللي بيظهر تحت الستيكر في واتساب: «الاسم • اسم الباكج»
 // بيتكتب في texts.js، ومحدش يقدر يغيّره غير الأدمن بأمر /stickername
@@ -53,7 +58,7 @@ const PAIR_NUMBER = (process.env.PAIR_NUMBER || '').replace(/\D/g, '');
 const DATA_DIR = process.env.DATA_DIR || './data';
 const AUTH_DIR = process.env.AUTH_DIR || './auth';
 const PAGE = 5; // كام ستيكر في المرة الواحدة في قوايم الأدمن
-const GALLERY_PAGE = 20; // كام ستيكر بالصوت يتبعت للأدمن في المرة لما يفتح باكج
+const GALLERY_PAGE = 20; // كام ستيكر يتبعت للأدمن في المرة لما الستيكرات بتتبعت واحد واحد (في الباكدج: PACK_MAX)
 const COUNT_STEPS = [5, 10, 15, 20, 25, 30, 40, 50]; // الناس بتختار عايزة كام ستيكر من دول
 const VOICE_MAX = 60; // أطول فويس يتحط على صورة (ثانية)
 const PER_LIST = 7; // كام اختيار في القائمة الواحدة (+ السابق والتالي والرجوع = 10)
@@ -571,67 +576,134 @@ async function showGallery(who, page = 0) {
   await menu(who, T.gallery, paged(items, page, 'gal', [{ id: 'home', title: B.home }, { id: 'end', title: B.finish }]));
 }
 
-// بيبعت ستيكرات الباكج بالصوت ستيكر ستيكر (GALLERY_PAGE في المرة)، وللأدمن تحت كل ستيكر اسم ورقم اللي عمله
-async function showPack(who, pid, offset = 0) {
-  const all = db.stickers(pid === 'all' ? undefined : pid);
-  const nav = [{ id: 'gal', title: B.back }, { id: 'home', title: B.home }, { id: 'end', title: B.finish }];
-  if (!all.length) return menu(who, T.packEmpty, nav);
+// src = الستيكرات منين: 'all' كل الأقسام، رقم = باكج واحد، 'panel' = «📋 كل الستيكرات» من لوحة الأدمن
+const srcOf = (x) => (x === 'all' || x === 'panel' ? x : Number(x));
+const stickersOf = (src) => db.stickers(typeof src === 'number' ? src : undefined);
+const titleOf = (src) => (typeof src === 'number' ? db.packName(src) : ALL_PACKS);
+const navOf = (src) => (src === 'panel'
+  ? [{ id: 'adm', title: B.admBack }]
+  : [{ id: 'gal', title: B.back }, { id: 'home', title: B.home }, { id: 'end', title: B.finish }]);
+// كام ستيكر يوصل للأدمن في المرة
+const adminPage = () => (packsOn() ? PACK_MAX : GALLERY_PAGE);
+
+// حد فتح باكج: الأدمن بيوصله على طول، والناس بتختار الأول عايزة كام ستيكر (5، 10، 15...) على حسب العدد اللي موجود
+async function showPack(who, src, offset = 0) {
+  const all = stickersOf(src);
+  if (!all.length) {
+    return src === 'panel'
+      ? menu(who, T.admEmpty, [...navOf(src), { id: 'home', title: B.home }])
+      : menu(who, T.packEmpty, navOf(src));
+  }
   if (offset >= all.length) offset = 0;
   await clearMenu(who.jid);
 
-  const packName = pid === 'all' ? ALL_PACKS : db.packName(pid);
-  if (!who.admin) {
-    // الناس العادية: يختار عايز كام ستيكر (5، 10، 15...) على حسب العدد اللي موجود
-    const left = all.length - offset;
-    if (left <= COUNT_STEPS[0]) {
-      if (offset === 0) await say(who.jid, fill(T.packHeader, { pack: packName, count: all.length }));
-      return sendPortion(who, pid, offset, left);
-    }
-    const body = offset === 0 ? fill(T.howMany, { pack: packName, count: all.length }) : fill(T.howManyMore, { n: left });
-    return menu(who, body, [...countOptions(pid, offset, left), ...nav]);
+  const left = all.length - offset;
+  const about = { pack: titleOf(src), count: all.length, people: byCreator(all).length };
+  if (!who.admin && left > COUNT_STEPS[0]) {
+    const body = offset === 0 ? fill(T.howMany, about) : fill(T.howManyMore, { n: left });
+    return menu(who, body, [...countOptions(src, offset, left), ...navOf(src)]);
   }
-  const list = byCreator(all).flat(); // الأدمن: ستيكرات كل شخص ورا بعض
-  const page = list.slice(offset, offset + GALLERY_PAGE);
-  if (offset === 0) await say(who.jid, fill(T.packHeader, { pack: packName, count: all.length }));
-  await sendStickers(who, page, { info: true });
-  nav.unshift({ id: `adm:delq:${pid}`, title: B.delPick });
-  const left = all.length - offset - GALLERY_PAGE;
-  if (left > 0) nav.unshift({ id: `pk1:${pid}:${offset + GALLERY_PAGE}`, title: fill(B.more, { n: Math.min(GALLERY_PAGE, left) }) });
-  await menu(who, left > 0 ? fill(T.moreLeft, { n: left }) : T.allShown, nav);
+  if (offset === 0) {
+    if (!packsOn() || left === 1) await say(who.jid, fill(src === 'panel' ? T.admList : T.packHeader, about));
+    else if (who.admin && about.people > 1) await say(who.jid, fill(T.admPacks, about));
+  }
+  return sendPortion(who, src, offset, who.admin ? adminPage() : left);
 }
 
 // اللي بيظهر لما حد يدوس على الستيكر: «Meedo GelGel Sound Sticker • ID 3»
 const labelOf = (s) => ({ name: stickerName(), publisher: `ID ${db.num(s)}${s.name ? ` · ${s.name}` : ''}` });
 
 // اختيارات «عايز كام ستيكر؟»: 5، 10، 15... لحد اللي فاضل، و«الكل» لو مش كتير
-function countOptions(pid, offset, left) {
-  const opts = COUNT_STEPS.filter((n) => n < left).map((n) => ({ id: `pn:${pid}:${offset}:${n}`, title: fill(B.nStickers, { n }) }));
-  if (left <= COUNT_STEPS[COUNT_STEPS.length - 1]) opts.push({ id: `pn:${pid}:${offset}:${left}`, title: fill(B.allN, { n: left }) });
+function countOptions(src, offset, left) {
+  const opts = COUNT_STEPS.filter((n) => n < left).map((n) => ({ id: `pn:${src}:${offset}:${n}`, title: fill(B.nStickers, { n }) }));
+  if (left <= COUNT_STEPS[COUNT_STEPS.length - 1]) opts.push({ id: `pn:${src}:${offset}:${left}`, title: fill(B.allN, { n: left }) });
   return opts;
 }
 
-// يبعت n ستيكر بالصوت من الباكج، وبعدين يسأله عايز كام كمان
-async function sendPortion(who, pid, offset, n) {
-  const all = db.stickers(pid === 'all' ? undefined : pid);
-  const nav = [{ id: 'gal', title: B.back }, { id: 'home', title: B.home }, { id: 'end', title: B.finish }];
-  if (!all.length) return menu(who, T.packEmpty, nav);
+// يبعت n ستيكر (في باكدج، أو واحد واحد لو one)، وبعدين يسأله عايز كام كمان
+async function sendPortion(who, src, offset, n, one = false) {
+  const all = stickersOf(src);
+  if (!all.length) return menu(who, T.packEmpty, navOf(src));
   if (offset >= all.length) offset = 0;
   await clearMenu(who.jid);
-  const page = all.slice(offset, offset + Math.max(1, n));
-  await sendStickers(who, page);
+  const list = who.admin ? byCreator(all).flat() : all; // الأدمن: ستيكرات كل شخص ورا بعض
+  const most = !who.admin ? PACK_MAX : one ? GALLERY_PAGE : adminPage();
+  const page = list.slice(offset, offset + Math.min(Math.max(1, n), most));
+  const packs = await sendStickers(who, page, { info: who.admin, name: titleOf(src), one });
+
   const next = offset + page.length;
   const left = all.length - next;
-  if (left > 0) return menu(who, fill(T.howManyMore, { n: left }), [...countOptions(pid, next, left), ...nav]);
-  return menu(who, T.allShown, nav);
+  const options = [];
+  if (left > 0 && who.admin) {
+    const more = Math.min(most, left);
+    options.push({ id: one ? `po:${src}:${next}:${more}` : `pk1:${src}:${next}`, title: fill(B.more, { n: more }) });
+  } else if (left > 0) {
+    options.push(...countOptions(src, next, left));
+  }
+  const withSound = packs.some((p) => p.stickers[0].ogg);
+  if (packs.length) options.push({ id: `po:${src}:${offset}:${page.length}`, title: B.oneByOne });
+  if (withSound && who.admin && !db.setting('packOk')) options.push({ id: 'adm:packtest', title: B.noPackSound });
+  if (who.admin) options.push({ id: `adm:delq:${src === 'panel' ? 'all' : src}`, title: B.delPick });
+  const rest = left > 0 ? fill(who.admin ? T.moreLeft : T.howManyMore, { n: left }) : T.allShown;
+  const about = withSound ? T.packSent : packs.length ? T.packSentSilent : '';
+  return menu(who, about ? `${about}\n\n${rest}` : rest, [...options, ...navOf(src)]);
 }
 
 const stickerInfo = (s) =>
   fill(T.stickerInfo, { n: db.num(s), pack: db.packName(s.pack), date: dateOf(s), creator: creatorLine(s) }) +
   (s.name ? `\n🏷 ${s.name}` : '');
 
-// يبعت ستيكرات، وللأدمن: تحت كل ستيكر رقمه واسم ورقم اللي عمله
-async function sendStickers(who, list, { info = false } = {}) {
+// أكتر من ستيكر = باكدج واتساب والصوت جوه كل ستيكر، وستيكر واحد بس = بيتبعت لوحده.
+// one = واحد واحد من غير باكدج. info (للأدمن) = ستيكرات كل شخص في باكدج لوحدها، وتحتها اسمه ورقمه.
+// أي ستيكر ما ينفعش يدخل الباكدج بيتبعت لوحده، فمفيش ستيكر بينقص. بيرجّع الباكدجات اللي اتبعتت
+async function sendStickers(who, list, { info = false, name = '', one = false } = {}) {
   if (info) await resolvePhones(list);
+  if (one || list.length < 2 || !packsOn()) {
+    await sendOneByOne(who, list, info);
+    return [];
+  }
+  const groups = (info ? byCreator(list) : [list]).map((g) => {
+    const { packs, alone } = packParts(g);
+    const title = (i) => `${stickerName()} • ${name}${packs.length > 1 ? ` (${i + 1})` : ''}`.slice(0, 120);
+    const publisher = info ? g[0].ownerName || '؟' : name;
+    return { packs: packs.map((stickers, i) => packOf(title(i), publisher, stickers)), alone };
+  });
+  // الباكدج الكبير اللي لسه ما اترفعش بياخد وقت، فنقوله
+  const fresh = groups.flatMap((g) => g.packs).filter((p) => !cachedPack(p));
+  if (fresh.reduce((sum, p) => sum + p.bytes, 0) > 2 * 1024 * 1024) {
+    await say(who.jid, fill(T.packWait, { n: fresh.reduce((sum, p) => sum + p.stickers.length, 0) }));
+  }
+  const done = [];
+  for (const { packs, alone } of groups) {
+    for (const p of packs) {
+      const from = p.stickers.map((x) => x.s);
+      try {
+        await sendPack(who, p);
+        done.push(p);
+      } catch (e) {
+        console.error('❌ الباكدج ما اتبعتش، هيتبعتوا واحد واحد:', e.message);
+        await say(who.jid, T.packFailed);
+        await sendOneByOne(who, from, info);
+        continue;
+      }
+      if (info) await say(who.jid, packInfo(from));
+      await sleep(700);
+    }
+    await sendOneByOne(who, alone, info);
+  }
+  return done;
+}
+
+const packInfo = (list) =>
+  fill(T.creatorPack, {
+    creator: creatorLine(list[0]),
+    count: list.length,
+    pack: [...new Set(list.map((s) => db.packName(s.pack)))].join('، '),
+    nums: list.map((s) => db.num(s)).sort((a, b) => a - b).join('، '),
+  });
+
+// ستيكر ستيكر، وللأدمن: تحت كل ستيكر رقمه واسم ورقم اللي عمله
+async function sendOneByOne(who, list, info) {
   for (const s of list) {
     try {
       await deliver(who.jid, s);
@@ -652,6 +724,201 @@ function byCreator(list) {
     groups.get(k).push(s);
   }
   return [...groups.values()];
+}
+
+// ---------- الباكدج: رسالة واحدة فيها كل الستيكرات بأصواتها (stickerpack.js)
+const PACKS_OK = packSupported();
+// /stickerpack off = المعرض يرجع يبعت واحد واحد
+const packsOn = () => PACKS_OK && db.setting('soundPacks', true);
+// الصوت بيتحط جوه الباكدج بأنهي طريقة: رقم من FORMATS (/packtest)، أو طريقة اتعلمها من باكدج الأدمن بعته
+const packFormat = () => {
+  const f = db.setting('packFormat', 1);
+  return (f && typeof f === 'object' ? f : FORMATS[f]) || FORMATS[1];
+};
+// واتساب عايز إيموجي لكل ستيكر في الباكدج: بناخده من اسم الباكج (😂 ميمز مصرية ← 😂)
+const emojiOf = (name) => String(name).match(/\p{Extended_Pictographic}\uFE0F?/u)?.[0] || '🔊';
+
+/** يقسم الستيكرات: packs = اللي هيتبعتوا في باكدجات، وalone = اللي هيتبعتوا لوحدهم */
+function packParts(list, label = labelOf) {
+  const packs = [];
+  const alone = [];
+  const files = [];
+  for (const s of list) {
+    try {
+      const webp = readFileSync(db.file(s.id, 'webp'));
+      const ogg = s.sound === false ? null : readFileSync(db.file(s.id, 'ogg'));
+      files.push({ s, webp, ogg, animated: webpInfo(webp).animated });
+    } catch {
+      alone.push(s); // فيه مشكلة في ملفه: ما نوقفش الباقيين علشانه
+    }
+  }
+  // اللي من غير صوت (ستيكرات قديمة) لوحدهم، علشان باكدج الصوت كله يبقى بصوت
+  for (const group of [files.filter((f) => f.ogg), files.filter((f) => !f.ogg)]) {
+    // الباكدج لازم كله متحرك أو كله ثابت: لو فيه الاتنين، الصورة الثابتة بتتحط كفريمين زي بعض وشكلها ما بيتغيّرش
+    const animated = group.some((f) => f.animated);
+    let part = [];
+    let bytes = 0;
+    const close = () => {
+      if (part.length > 1) packs.push(part);
+      else alone.push(...part.map((p) => p.s));
+      part = [];
+      bytes = 0;
+    };
+    for (const { s, webp: file, ogg, animated: moves } of group) {
+      let webp;
+      try {
+        webp = labelSticker(animated && !moves ? stillToAnimated(file) : file, ogg, label(s));
+      } catch {
+        // ملف الصورة مش سليم
+      }
+      if (!webp || Math.max(webp.length, ogg?.length || 0) > FILE_MAX_BYTES) {
+        alone.push(s);
+        continue;
+      }
+      const size = webp.length + (ogg?.length || 0);
+      if (part.length === PACK_MAX || bytes + size > PACK_MAX_BYTES) close();
+      part.push({ s, webp, ogg, animated, emojis: [emojiOf(db.packName(s.pack))], waveform: Buffer.from(s.waveform || '', 'base64') });
+      bytes += size;
+    }
+    close();
+  }
+  return { packs, alone };
+}
+
+// نفس الستيكرات بنفس الأصوات والأسماء = نفس الباكدج، فمش بنرفعه تاني لمدة 12 ساعة
+const packCache = new Map(); // key -> { at, pack: Promise }
+const PACK_CACHE_MS = 12 * 60 * 60 * 1000;
+function packOf(name, publisher, stickers, format = packFormat()) {
+  const files = stickers.map((x) => [sha256(x.webp), x.ogg && sha256(x.ogg)]);
+  return {
+    name,
+    publisher,
+    stickers,
+    format,
+    bytes: stickers.reduce((sum, x) => sum + x.webp.length + (x.ogg?.length || 0), 0),
+    key: sha256(JSON.stringify([name, publisher, format, files])),
+  };
+}
+function cachedPack({ key }) {
+  const hit = packCache.get(key);
+  if (hit && Date.now() - hit.at > PACK_CACHE_MS) packCache.delete(key);
+  return packCache.get(key)?.pack;
+}
+async function sendPack(who, p) {
+  let pack = cachedPack(p);
+  if (!pack) {
+    pack = makeStickerPack(sock, { ...p, logger });
+    packCache.set(p.key, { at: Date.now(), pack });
+    pack.catch(() => packCache.delete(p.key));
+    if (packCache.size > 200) packCache.delete(packCache.keys().next().value);
+  }
+  keep(await sendStickerPack(sock, who.jid, await pack));
+  console.log(`📦 باكدج «${p.name}» (${p.stickers.length} ستيكر) اتبعت لـ ${who.name}`);
+}
+
+// /packtest: نفس الباكدج بكذا طريقة للصوت، علشان الأدمن يشوف أنهي واحدة موبايله بيشغّل صوتها
+const testLabel = (n) => `${stickerName()} · تجربة ${n}`;
+const testNoOf = (webp) => {
+  try {
+    return readExif(webp)?.['sticker-pack-name']?.match(/ · تجربة (\d+)$/)?.[1];
+  } catch {
+    return null;
+  }
+};
+async function packTest(who) {
+  if (!PACKS_OK) return say(who.jid, T.packsBroken);
+  const tests = Object.keys(FORMATS);
+  // أقصر أصوات: علشان لو تجربة ما طلّعتش صوت ما يبقاش السبب إن الصوت طويل
+  const list = db.stickers().filter((s) => s.sound !== false).sort((a, b) => (a.seconds || 60) - (b.seconds || 60));
+  if (list.length < 2) return say(who.jid, T.packTestFew);
+  await say(who.jid, fill(T.packTestIntro, { n: tests.length }));
+  for (const [i, n] of tests.entries()) {
+    const pair = list.length >= 2 * tests.length ? list.slice(2 * i, 2 * i + 2) : list.slice(0, 2);
+    const { packs: [stickers] } = packParts(pair, (s) => ({ ...labelOf(s), name: testLabel(n) }));
+    try {
+      if (!stickers) throw new Error('الستيكرات دي ما تنفعش في باكدج');
+      await sendPack(who, packOf(testLabel(n), fill(B.packTry, { n }), stickers, FORMATS[n]));
+    } catch (e) {
+      await say(who.jid, `❌ تجربة ${n} ما اتبعتتش: ${e.message}`);
+    }
+    await sleep(700);
+  }
+  return menu(who, T.packTestAsk, [
+    ...tests.map((n) => ({ id: `adm:pf:${n}`, title: fill(B.packTry, { n }) })),
+    { id: 'adm:pf:0', title: B.packNone },
+  ]);
+}
+
+// الأدمن بعت باكدج: نشوف الصوت متحط فيه إزاي، ولو فيه صوت نعمل باكدجاتنا زيه
+async function onPack(who, p) {
+  const info = describePack(p);
+  const sound = (info?.stickers || []).filter((s) => s.audio).length;
+  await say(who.jid, fill(T.packRead, { name: p.name || '؟', count: p.stickers?.length || 0, sound }));
+  const format = formatOf(info, p.stickerPackOrigin);
+  const same = format && ['wrap', 'naming', 'ext', 'mime'].every((k) => format[k] === packFormat()[k]);
+  if (same) {
+    await say(who.jid, T.packSame); // باكدج من بتوعنا، أو معمول زيهم بالظبط
+  } else if (format) {
+    db.setSetting('packFormat', format);
+    db.setSetting('soundPacks', true);
+    await say(who.jid, T.packLearned);
+  } else if (sound) {
+    await say(who.jid, T.packOtherSound);
+  }
+  // تفاصيل الباكدج: بتتحفظ في data/debug علشان لو احتجنا نصلّح حاجة
+  const report = { ...info, name: p.name, origin: p.stickerPackOrigin, tray: p.trayIconFileName, format, raw: rawPack(p) };
+  const file = join(DATA_DIR, 'debug', `pack-${Date.now()}`);
+  mkdirSync(join(DATA_DIR, 'debug'), { recursive: true });
+  try {
+    const parts = [];
+    for await (const part of await downloadContentFromMessage(p, 'sticker-pack')) parts.push(part);
+    report.files = zipNames(Buffer.concat(parts));
+    writeFileSync(`${file}.zip`, Buffer.concat(parts));
+  } catch (e) {
+    report.files = `❌ ${e.message}`;
+  }
+  writeFileSync(`${file}.json`, JSON.stringify(report, null, 1));
+  const first = info?.stickers.find((s) => s.audio) || info?.stickers[0];
+  const details = JSON.stringify({ wrap: info?.wrap, origin: report.origin, fields: info?.fields, tray: report.tray, sticker: first, files: [report.files].flat().slice(0, 3) });
+  await say(who.jid, fill(T.packDetails, { details }));
+}
+
+// حد دوس على ستيكر جوه الباكدج فاتبعت للبوت من غير صوته (واتساب عنده ما خدش الصوت من الباكدج):
+// نبعتهوله بصوته. بنعرفه من الصورة نفسها، فبيشتغل حتى لو الاسم اللي عليه اتغيّر
+const pictures = new Map(); // id الستيكر -> بصمة صورته
+function stickerByPicture(webp) {
+  const id = pictureId(webp);
+  return db.stickers().find((s) => {
+    if (s.sound === false) return false;
+    if (!pictures.has(s.id)) {
+      try {
+        pictures.set(s.id, pictureId(readFileSync(db.file(s.id, 'webp'))));
+      } catch {
+        return false;
+      }
+    }
+    return pictures.get(s.id) === id;
+  });
+}
+async function silentFromPack(who, msg) {
+  let webp;
+  let s;
+  try {
+    webp = await downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
+    s = stickerByPicture(webp);
+  } catch {
+    return false; // مش قادرين ننزّله أو مش WebP: يبقى مش بتاعنا
+  }
+  const test = testNoOf(webp);
+  if (test) {
+    await say(who.jid, fill(T.packTestSilent, { n: test }));
+    return true;
+  }
+  if (!s) return false;
+  console.log(`🔇 ${who.name} بعت ستيكر ${db.num(s)} من الباكدج من غير صوت، هيوصله بصوته`);
+  await deliver(who.jid, s);
+  await say(who.jid, fill(T.fromPack, { n: db.num(s) }));
+  return true;
 }
 
 // يبعت ستيكر محفوظ
@@ -822,9 +1089,10 @@ async function act(who, id) {
       await clearMenu(who.jid);
       menus.delete(who.jid);
       return say(who.jid, T.bye);
-    case 'pk': return showPack(who, x === 'all' ? 'all' : Number(x), Number(y) || 0);
-    case 'pk1': return showPack(who, x === 'all' ? 'all' : Number(x), Number(y) || 0);
-    case 'pn': return sendPortion(who, x === 'all' ? 'all' : Number(x), Number(y) || 0, Number(z) || 5);
+    case 'pk': return showPack(who, srcOf(x), Number(y) || 0);
+    case 'pk1': return showPack(who, srcOf(x), Number(y) || 0);
+    case 'pn': return sendPortion(who, srcOf(x), Number(y) || 0, Number(z) || 5);
+    case 'po': return sendPortion(who, srcOf(x), Number(y) || 0, Number(z) || 5, true);
     case 'go': return choosePack(who, Number(x));
     case 'gop': return showChoosePack(who, Number(x) || 0);
     case 'vs': return useVideo(who, x);
@@ -861,8 +1129,20 @@ async function testModes(who) {
 // ======================= الأدمن =======================
 const owners = () => new Set(db.stickers().map((s) => s.owner)).size;
 
+// أرقام الستيكرات اللي ملف من ملفاتها مش موجود في data (المفروض دايماً مفيش)
+const missingFiles = () =>
+  db.stickers()
+    .filter((s) => (s.sound === false ? ['webp'] : ['webp', 'ogg']).some((ext) => !existsSync(db.file(s.id, ext))))
+    .map((s) => db.num(s))
+    .sort((a, b) => a - b);
+const filesState = () => {
+  const missing = missingFiles();
+  if (missing.length) return fill(T.filesMissing, { nums: missing.slice(0, 20).join('، ') });
+  return db.count() ? T.filesOk : '';
+};
+
 async function showAdmin(who) {
-  await menu(who, fill(T.admPanel, { stickers: db.count(), people: owners(), packs: db.packs().length }), [
+  await menu(who, fill(T.admPanel, { stickers: db.count(), state: filesState(), people: owners(), packs: db.packs().length }), [
     { id: 'adm:list:0', title: B.admAll },
     { id: 'adm:delq:all', title: B.admDelete },
     { id: 'adm:wipe', title: B.admWipe },
@@ -873,29 +1153,13 @@ async function showAdmin(who) {
   ]);
 }
 
-// كل الستيكرات: كل ستيكر بيتبعت، وفوقه رقمه والباكج والتاريخ واسم ورقم اللي عمله
-async function showAllStickers(who, offset = 0) {
-  const all = db.stickers();
-  if (!all.length) return menu(who, T.admEmpty, [{ id: 'adm', title: B.admBack }, { id: 'home', title: B.home }]);
-  const groups = byCreator(all);
-  const list = groups.flat();
-  if (offset >= list.length) offset = 0;
-  if (offset === 0) await say(who.jid, fill(T.admList, { count: all.length, people: groups.length }));
-  await sendStickers(who, list.slice(offset, offset + GALLERY_PAGE), { info: true });
-  const left = list.length - offset - GALLERY_PAGE;
-  const options = [];
-  if (left > 0) options.push({ id: `adm:list:${offset + GALLERY_PAGE}`, title: fill(B.more, { n: Math.min(GALLERY_PAGE, left) }) });
-  options.push({ id: 'adm:delq:all', title: B.delPick }, { id: 'adm', title: B.admBack });
-  await menu(who, left > 0 ? fill(T.moreLeft, { n: left }) : T.allShown, options);
-}
-
 // يختار ستيكر يمسحه (من الليستة، أو من الباكج اللي بيتفرج عليه)
 async function pickDelete(who, src, offset = 0) {
   const all = db.stickers(src === 'all' || src === 'list' ? undefined : Number(src));
   if (!all.length) return menu(who, T.admEmpty, [{ id: 'adm', title: B.admBack }, { id: 'home', title: B.home }]);
   if (offset >= all.length) offset = 0;
   const page = all.slice(offset, offset + PAGE);
-  await sendStickers(who, page, { info: true }); // كل ستيكر وتحته اسم ورقم اللي عمله
+  await sendStickers(who, page, { info: true, one: true }); // كل ستيكر لوحده وتحته اسم ورقم اللي عمله
   const options = page.map((s) => ({ id: `adm:ask:${s.id}`, title: `🆔 ${db.num(s)} · ${s.ownerName}`.slice(0, 60) }));
   const left = all.length - offset - PAGE;
   if (left > 0) options.push({ id: `adm:pick:${src}:${offset + PAGE}`, title: fill(B.more, { n: Math.min(PAGE, left) }) });
@@ -937,7 +1201,7 @@ async function showPeople(who) {
 
 async function adminAct(who, action, p1, p2) {
   switch (action) {
-    case 'list': return showAllStickers(who, Number(p1) || 0);
+    case 'list': return showPack(who, 'panel', Number(p1) || 0);
     case 'delq':
       // قبل ما نبعت الستيكرات: يمكن هو عارف رقم الستيكر اللي عايز يمسحه
       deleteNum.delete(who.jid);
@@ -972,8 +1236,26 @@ async function adminAct(who, action, p1, p2) {
       const list = db.menuPacks().map((p) => `• ${p.name} (${db.count(p.id)})`).join('\n');
       return menu(who, fill(T.packsInfo, { list }), [{ id: 'adm', title: B.admBack }, { id: 'home', title: B.home }]);
     }
+    case 'packtest': return packTest(who);
+    case 'pf': // رد على /packtest: أنهي طريقة الصوت اشتغل فيها
+      if (!FORMATS[p1]) {
+        db.setSetting('soundPacks', false);
+        return say(who.jid, T.packTestNone);
+      }
+      db.setSetting('packFormat', Number(p1));
+      db.setSetting('soundPacks', true);
+      db.setSetting('packOk', true);
+      return menu(who, fill(T.packTestOk, { n: p1 }), [{ id: 'gal', title: B.gallery }, { id: 'adm', title: B.admBack }]);
+    case 'packmode':
+      db.setSetting('soundPacks', !db.setting('soundPacks', true));
+      return adminAct(who, 'settings');
     case 'settings':
-      return menu(who, fill(T.settings, { label: stickerName(), mode: MODE_NAMES[buttonsMode()] }), [
+      return menu(who, fill(T.settings, {
+        label: stickerName(),
+        mode: MODE_NAMES[buttonsMode()],
+        packs: !PACKS_OK ? T.packsBroken : packsOn() ? T.packsOn : T.packsOff,
+      }), [
+        ...(PACKS_OK ? [{ id: 'adm:packmode', title: packsOn() ? B.packsTurnOff : B.packsTurnOn }] : []),
         { id: 'adm', title: B.admBack },
         { id: 'home', title: B.home },
       ]);
@@ -1033,6 +1315,12 @@ async function adminCommand(who, text) {
       soundEdits.set(who.jid, { id: s.id, at: Date.now() });
       return say(who.jid, fill(T.soundAsk, { n: db.num(s) }));
     }
+    case '/packtest': return packTest(who);
+    case '/stickerpack': {
+      const on = { on: true, off: false }[arg.toLowerCase()];
+      if (on !== undefined) db.setSetting('soundPacks', on);
+      return adminAct(who, 'settings');
+    }
     case '/clean': {
       const on = { on: true, off: false }[arg.toLowerCase()];
       if (on !== undefined) db.setSetting('cleanMenus', on);
@@ -1077,6 +1365,8 @@ async function adminCommand(who, text) {
           '/soundrename 3 ← يغيّر صوت الستيكر رقم 3 (ابعت بعدها الفويس الجديد)\n' +
           '/buttons ← شكل الاختيارات (تصويت، أزرار، قائمة، أرقام)\n' +
           '/stickername الاسم ← اللي بيظهر تحت الستيكر\n' +
+          '/stickerpack on أو off ← المعرض يبعت باكدج واتساب ولا ستيكر ستيكر\n' +
+          '/packtest ← لو الباكدج جه من غير صوت: بيجرّب كذا طريقة للصوت\n' +
           '/clean on أو off ← الاختيارات القديمة تتمسح ولا تفضل\n' +
           'امسح رقم ← تمسح أي ستيكر',
       );
@@ -1181,8 +1471,8 @@ async function onSticker(who, msg, sticker) {
   }
   const audio = soundOf(sticker);
   if (!audio) {
-    // الستيكرات اللي من غير صوت ما بتتضافش للمعرض
-    await say(who.jid, T.needSound);
+    // الستيكرات اللي من غير صوت ما بتتضافش للمعرض. بس لو هو من باكدج بعتناه بنرد عليه بصوته
+    if (!(await silentFromPack(who, msg))) await say(who.jid, T.needSound);
     return askPack(who);
   }
   const base = join(TMP, randomUUID());
@@ -1191,6 +1481,11 @@ async function onSticker(who, msg, sticker) {
   try {
     const webp = await downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
     item.animated = webpInfo(webp).animated; // وكمان بيتأكد إنه WebP فعلاً
+    const test = testNoOf(webp);
+    if (test) {
+      await say(who.jid, fill(T.packTestHeard, { n: test })); // ستيكر من /packtest، مش جديد
+      return askPack(who);
+    }
     writeFileSync(item.webp, webp);
     if (audio) {
       const sound = await downloadSound(audio);
@@ -1431,6 +1726,7 @@ async function onMessage(msg) {
   const sticker = content.stickerMessage;
   const image = imageOf(content);
   const audio = content.audioMessage;
+  const pack = who.admin && content.stickerPackMessage;
   let choice = tappedChoice(content);
   if (content.pollUpdateMessage) {
     const v = await votedChoice(msg, content.pollUpdateMessage);
@@ -1443,6 +1739,7 @@ async function onMessage(msg) {
   else if (sticker) what = soundOf(sticker) ? '[ستيكر صوت]' : '[ستيكر]';
   else if (image) what = '[صورة]';
   else if (audio) what = audio.ptt ? '[فويس]' : '[صوت]';
+  else if (pack) what = '[باكدج]';
   else if (choice?.id) what = `[اختار ${choice.id}]`;
   else if (choice?.unknownVote) what = '[تصويت]';
   console.log(`📩 ${who.name} (${who.number ? '+' + who.number : 'lid ' + who.lid}): ${what}`);
@@ -1452,6 +1749,7 @@ async function onMessage(msg) {
     else if (sticker) await onSticker(who, msg, sticker);
     else if (image) await onImage(who, msg);
     else if (audio) await onAudio(who, audio, msg);
+    else if (pack) await onPack(who, pack);
     else if (choice?.id) await act(who, choice.id);
     else if (choice?.unknownVote) {
       // مش عارفين اختار إيه: نبعتله نفس الاختيارات بالأرقام
@@ -1563,6 +1861,8 @@ try {
   process.exit(1);
 }
 console.log(`🎧 ${BOT_NAME} بيبدأ... نسخة ${VERSION} (الأدمن: ${ADMINS.length ? ADMINS.join(', ') : 'مفيش'})`);
+console.log(`🎞 المعرض فيه ${db.count()} ستيكر ${filesState()}`);
+if (!PACKS_OK) console.log(T.packsBroken);
 // علشان stop.bat يعرف يقفل البوت، وstart.bat ما يشغّلش اتنين مع بعض
 writeFileSync('bot.pid', String(process.pid));
 // غلطة في رسالة واحدة ما توقفش البوت كله

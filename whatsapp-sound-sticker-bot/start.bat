@@ -7,6 +7,8 @@ if not exist node_modules (
   echo Installing packages, please wait...
   call npm.cmd install
 )
+rem lets the bot send sticker packs (npm install does this too; doing it again is harmless)
+node patch-baileys.js >nul 2>&1
 rem one bot at a time: stop the one that is already running
 if exist bot.pid (
   for /f "usebackq delims=" %%p in ("bot.pid") do taskkill /f /fi "PID eq %%p" /fi "IMAGENAME eq node.exe" >nul 2>&1

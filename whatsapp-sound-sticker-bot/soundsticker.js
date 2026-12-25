@@ -24,7 +24,7 @@ export const FFPROBE = process.env.FFPROBE_PATH || 'ffprobe';
 const STICKER_SIZE = 512;
 const MAX_WEBP_BYTES = 490 * 1024; // WhatsApp's limit for animated stickers is ~500 KB
 const MAX_OGG_BYTES = 950 * 1000;
-const AUDIO_MIME = 'audio/ogg; codecs=opus';
+export const AUDIO_MIME = 'audio/ogg; codecs=opus';
 
 // ---------------------------------------------------------------- ffmpeg
 
@@ -145,12 +145,13 @@ async function waveform(oggPath) {
 
 // ---------------------------------------------------------------- WebP EXIF
 
-function webpChunks(buf) {
-  if (buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WEBP') {
+// from: where the chunks start, for the ones inside a frame (a whole file starts with a 12-byte header)
+function webpChunks(buf, from = 0) {
+  if (!from && (buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WEBP')) {
     throw new Error('not a WebP file');
   }
   const chunks = [];
-  let off = 12;
+  let off = from || 12;
   while (off + 8 <= buf.length) {
     const id = buf.toString('ascii', off, off + 4);
     const size = buf.readUInt32LE(off + 4);
@@ -208,6 +209,54 @@ export function webpInfo(webp) {
   const chunks = webpChunks(webp);
   const vp8x = chunks.find((c) => c.id === 'VP8X');
   return { animated: chunks.some((c) => c.id === 'ANIM') || Boolean(vp8x && vp8x.data[0] & 0x02) };
+}
+
+// The chunks that hold the picture itself (transparency + image)
+const isImage = (c) => c.id === 'ALPH' || c.id === 'VP8 ' || c.id === 'VP8L';
+
+/**
+ * A still sticker as an animated one: the same picture, untouched, in two equal frames.
+ * A sticker pack has to be all animated or all still, so this lets a photo sticker join
+ * a pack of animated ones.
+ */
+export function stillToAnimated(webp) {
+  const chunks = webpChunks(webp);
+  if (chunks.some((c) => c.id === 'ANIM')) return webp;
+  const image = Buffer.concat(chunks.filter(isImage).map((c) => chunk(c.id, c.data)));
+  if (!image.length) throw new Error('no image in the WebP file');
+  const vp8x = Buffer.from((chunks.find((c) => c.id === 'VP8X') || makeVp8x(chunks)).data);
+  vp8x[0] = (vp8x[0] & 0x10) | 0x02; // keep "has alpha", set "is animated"
+  const head = Buffer.alloc(16); // x and y stay 0
+  vp8x.copy(head, 6, 4, 10); // width - 1 and height - 1
+  head.writeUIntLE(1000, 12, 3); // one second
+  head[15] = 0x02; // draw the frame as is, no blending
+  const frame = chunk('ANMF', Buffer.concat([head, image]));
+  const body = Buffer.concat([
+    Buffer.from('WEBP', 'ascii'),
+    chunk('VP8X', vp8x),
+    chunk('ANIM', Buffer.alloc(6)), // transparent background, loops forever
+    frame,
+    frame,
+  ]);
+  const riff = Buffer.alloc(8);
+  riff.write('RIFF', 0, 'ascii');
+  riff.writeUInt32LE(body.length, 4);
+  return Buffer.concat([riff, body]);
+}
+
+/**
+ * Fingerprint of the picture alone, whatever its label or container: the same for a sticker
+ * in the gallery, the same sticker coming back from a phone, and its stillToAnimated version.
+ */
+export function pictureId(webp) {
+  const chunks = webpChunks(webp);
+  const frames = chunks.filter((c) => c.id === 'ANMF').map((c) => webpChunks(c.data, 16));
+  const ids = (frames.length ? frames : [chunks]).map((list) => {
+    const h = createHash('sha256');
+    for (const c of list.filter(isImage)) h.update(c.data);
+    return h.digest('hex');
+  });
+  return createHash('sha256').update(ids.filter((id, i) => id !== ids[i - 1]).join()).digest('hex');
 }
 
 export function addExif(webp, meta) {
@@ -353,7 +402,7 @@ function varint(n) {
   out.push(n);
   return Buffer.from(out);
 }
-const field = (no, bytes) => Buffer.concat([varint((no << 3) | 2), varint(bytes.length), bytes]);
+export const field = (no, bytes) => Buffer.concat([varint((no << 3) | 2), varint(bytes.length), bytes]);
 
 // Incoming sound stickers: Baileys doesn't know field 134 and would drop it, so the
 // message would look empty. We read it ourselves: the sticker becomes a normal
@@ -374,7 +423,7 @@ function readVarint(buf, pos) {
 }
 
 /** the length-delimited fields of one protobuf message: [{ no, bytes }] */
-function fieldsOf(buf) {
+export function fieldsOf(buf) {
   const out = [];
   let pos = 0;
   while (pos < buf.length) {
