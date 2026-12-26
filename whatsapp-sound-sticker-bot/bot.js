@@ -36,7 +36,7 @@ import {
 } from './stickerpack.js';
 
 // ======================= الإعدادات =======================
-const VERSION = '25'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
+const VERSION = '26'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
 const BOT_NAME = process.env.BOT_NAME || 'ستيكر صوت';
 // الاسم الثابت اللي بيظهر تحت الستيكر في واتساب: «الاسم • اسم الباكج»
 // بيتكتب في texts.js، ومحدش يقدر يغيّره غير الأدمن بأمر /stickername
@@ -1207,6 +1207,8 @@ async function publish(who, pid, nums = null) {
   else if (done.length > 1) body = fill(T.publishedMany, { n: done.length, pack });
   else body = fill(T.published, { pack });
   if (made.length && added) body += '\n' + fill(T.addedToo, { n: added });
+  // الـ ID بتاع كل ستيكر اتنشر، علشان يعرفه من غير ما يدوس عليه
+  body += '\n' + fill(T.yourIds, { nums: done.map((x) => db.num(x)).join('، ') });
   if (pendingCount(who.jid) && !pending.finalizing) {
     // لسه فيه أرقام ما اتحطتش في باكج: نسأله عليها
     await say(who.jid, body);
