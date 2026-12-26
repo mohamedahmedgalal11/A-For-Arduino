@@ -168,6 +168,14 @@ function chunk(id, data) {
   return Buffer.concat([head, data, data.length & 1 ? Buffer.alloc(1) : Buffer.alloc(0)]);
 }
 
+function toWebp(chunks) {
+  const body = Buffer.concat([Buffer.from('WEBP', 'ascii'), ...chunks.map((c) => chunk(c.id, c.data))]);
+  const head = Buffer.alloc(8);
+  head.write('RIFF', 0, 'ascii');
+  head.writeUInt32LE(body.length, 4);
+  return Buffer.concat([head, body]);
+}
+
 function exifPayload(meta) {
   const json = Buffer.from(JSON.stringify(meta), 'utf8');
   const h = Buffer.alloc(26);
@@ -205,10 +213,27 @@ function makeVp8x(chunks) {
   return { id: 'VP8X', data };
 }
 
+/** { animated, width, height, frames, ms }: ms = how long the animation runs (0 = still) */
 export function webpInfo(webp) {
   const chunks = webpChunks(webp);
-  const vp8x = chunks.find((c) => c.id === 'VP8X');
-  return { animated: chunks.some((c) => c.id === 'ANIM') || Boolean(vp8x && vp8x.data[0] & 0x02) };
+  const { data } = chunks.find((c) => c.id === 'VP8X') || makeVp8x(chunks);
+  const frames = chunks.filter((c) => c.id === 'ANMF');
+  return {
+    animated: chunks.some((c) => c.id === 'ANIM') || Boolean(data[0] & 0x02),
+    width: data.readUIntLE(4, 3) + 1,
+    height: data.readUIntLE(7, 3) + 1,
+    frames: frames.length || 1,
+    ms: frames.reduce((sum, f) => sum + f.data.readUIntLE(12, 3), 0),
+  };
+}
+
+/** { seconds, channels } of an Ogg/Opus file, or null */
+export function oggInfo(ogg) {
+  const head = ogg.indexOf('OpusHead');
+  const last = ogg.lastIndexOf('OggS');
+  if (head < 0 || last < 0 || last + 14 > ogg.length) return null;
+  const samples = Number(ogg.readBigInt64LE(last + 6)) - ogg.readUInt16LE(head + 10);
+  return { seconds: Math.max(0, samples / 48000), channels: ogg[head + 9] };
 }
 
 // The chunks that hold the picture itself (transparency + image)
@@ -230,18 +255,40 @@ export function stillToAnimated(webp) {
   vp8x.copy(head, 6, 4, 10); // width - 1 and height - 1
   head.writeUIntLE(1000, 12, 3); // one second
   head[15] = 0x02; // draw the frame as is, no blending
-  const frame = chunk('ANMF', Buffer.concat([head, image]));
-  const body = Buffer.concat([
-    Buffer.from('WEBP', 'ascii'),
-    chunk('VP8X', vp8x),
-    chunk('ANIM', Buffer.alloc(6)), // transparent background, loops forever
-    frame,
-    frame,
-  ]);
-  const riff = Buffer.alloc(8);
-  riff.write('RIFF', 0, 'ascii');
-  riff.writeUInt32LE(body.length, 4);
-  return Buffer.concat([riff, body]);
+  const frame = { id: 'ANMF', data: Buffer.concat([head, image]) };
+  const loop = { id: 'ANIM', data: Buffer.alloc(6) }; // transparent background, loops forever
+  return toWebp([{ id: 'VP8X', data: vp8x }, loop, frame, frame]);
+}
+
+/**
+ * A lighter copy of an animated sticker (half to two thirds of the size): some frames are left out, never
+ * going below 5 per second, and the frames that stay keep their quality and fill the same time.
+ * null = not possible: too few frames already, or its frames are not complete pictures on their own.
+ */
+export function lighter(webp) {
+  const chunks = webpChunks(webp);
+  const frames = chunks.filter((c) => c.id === 'ANMF').map((c) => c.data);
+  const { width, height, ms } = webpInfo(webp);
+  const fps = (frames.length * 1000) / ms;
+  const every = fps >= 9.5 ? 2 : fps >= 7.4 ? 3 : 0; // which frames go: one of every 2, or one of every 3
+  if (!every || frames.length < 6) return null;
+  const alpha = (f) => webpChunks(f, 16).find((c) => c.id === 'ALPH')?.data || Buffer.alloc(0);
+  const full = (f) => !f.readUIntLE(0, 6) && f.readUIntLE(6, 3) + 1 === width && f.readUIntLE(9, 3) + 1 === height;
+  const first = alpha(frames[0]);
+  const alone =
+    frames.every((f) => f[15] & 2) || // replaces the frame before it
+    frames.every((f) => f[15] & 1) || // cleared before the next one
+    frames.every((f) => f.toString('latin1', 16, 20) !== 'VP8L' && alpha(f).equals(first)); // covers the same area
+  if (!alone || !frames.every(full)) return null;
+  const kept = [];
+  let i = 0;
+  let last;
+  for (const c of chunks) {
+    if (c.id !== 'ANMF') kept.push(c);
+    else if (i++ % every !== every - 1) kept.push({ id: c.id, data: (last = Buffer.from(c.data)) });
+    else last.writeUIntLE(last.readUIntLE(12, 3) + c.data.readUIntLE(12, 3), 12, 3);
+  }
+  return toWebp(kept);
 }
 
 /**
@@ -266,15 +313,7 @@ export function addExif(webp, meta) {
   const data = Buffer.from(vp8x.data);
   data[0] |= 0x08; // EXIF present
   vp8x.data = data;
-  const body = Buffer.concat([
-    Buffer.from('WEBP', 'ascii'),
-    ...chunks.map((c) => chunk(c.id, c.data)),
-    chunk('EXIF', exifPayload(meta)),
-  ]);
-  const head = Buffer.alloc(8);
-  head.write('RIFF', 0, 'ascii');
-  head.writeUInt32LE(body.length, 4);
-  return Buffer.concat([head, body]);
+  return toWebp([...chunks, { id: 'EXIF', data: exifPayload(meta) }]);
 }
 
 /**
@@ -422,17 +461,21 @@ function readVarint(buf, pos) {
   return [n, pos];
 }
 
-/** the length-delimited fields of one protobuf message: [{ no, bytes }] */
+/** The fields of a protobuf message: { no, bytes } for text, bytes and messages, { no, value } for numbers */
 export function fieldsOf(buf) {
   const out = [];
+  if (!buf) return out;
   let pos = 0;
   while (pos < buf.length) {
     let tag;
     [tag, pos] = readVarint(buf, pos);
     const no = Math.floor(tag / 8);
     const type = tag & 7;
-    if (type === 0) [, pos] = readVarint(buf, pos);
-    else if (type === 1) pos += 8;
+    if (type === 0) {
+      let value;
+      [value, pos] = readVarint(buf, pos);
+      out.push({ no, value });
+    } else if (type === 1) pos += 8;
     else if (type === 5) pos += 4;
     else if (type === 2) {
       let len;

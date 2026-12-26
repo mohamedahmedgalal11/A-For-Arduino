@@ -16,26 +16,27 @@ import makeWASocket, {
   isPnUser,
   jidNormalizedUser,
   normalizeMessageContent,
+  prepareWAMessageMedia,
   useMultiFileAuthState,
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import QRCode from 'qrcode';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DB, MISC_ID, plain } from './db.js';
 import { ALL_PACKS, B, STICKER_LABEL, T, fill } from './texts.js';
 import {
-  buildSoundSticker, checkFfmpeg, importSound, labelSticker, makeStillWebp, pictureId, probe, readExif, sendSoundSticker, soundOf,
+  buildSoundSticker, checkFfmpeg, importSound, labelSticker, lighter, makeStillWebp, pictureId, probe, readExif, sendSoundSticker, soundOf,
   stillToAnimated, videoSound, webpInfo,
 } from './soundsticker.js';
 import {
-  FILE_MAX_BYTES, FORMATS, PACK_MAX, PACK_MAX_BYTES, describePack, formatOf, makeStickerPack, packSupported,
-  rawPack, sendStickerPack, zipNames,
+  PACK_MAX, PACK_MAX_BYTES, PACK_MIN, describePack, makeStickerPack, openPack, packProblem, packSupported,
+  rawPack, sameAsOurs, samePack, sendStickerPack, sizesOf,
 } from './stickerpack.js';
 
 // ======================= الإعدادات =======================
-const VERSION = '22'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
+const VERSION = '23'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
 const BOT_NAME = process.env.BOT_NAME || 'ستيكر صوت';
 // الاسم الثابت اللي بيظهر تحت الستيكر في واتساب: «الاسم • اسم الباكج»
 // بيتكتب في texts.js، ومحدش يقدر يغيّره غير الأدمن بأمر /stickername
@@ -58,7 +59,8 @@ const PAIR_NUMBER = (process.env.PAIR_NUMBER || '').replace(/\D/g, '');
 const DATA_DIR = process.env.DATA_DIR || './data';
 const AUTH_DIR = process.env.AUTH_DIR || './auth';
 const PAGE = 5; // كام ستيكر في المرة الواحدة في قوايم الأدمن
-const GALLERY_PAGE = 20; // كام ستيكر يتبعت للأدمن في المرة لما الستيكرات بتتبعت واحد واحد (في الباكدج: PACK_MAX)
+const GALLERY_PAGE = 20; // كام ستيكر يتبعت للأدمن في المرة لما الستيكرات بتتبعت واحد واحد
+const PACKS_PAGE = 60; // ولما بتتبعت باكدجات
 const COUNT_STEPS = [5, 10, 15, 20, 25, 30, 40, 50]; // الناس بتختار عايزة كام ستيكر من دول
 const VOICE_MAX = 60; // أطول فويس يتحط على صورة (ثانية)
 const PER_LIST = 7; // كام اختيار في القائمة الواحدة (+ السابق والتالي والرجوع = 10)
@@ -584,7 +586,7 @@ const navOf = (src) => (src === 'panel'
   ? [{ id: 'adm', title: B.admBack }]
   : [{ id: 'gal', title: B.back }, { id: 'home', title: B.home }, { id: 'end', title: B.finish }]);
 // كام ستيكر يوصل للأدمن في المرة
-const adminPage = () => (packsOn() ? PACK_MAX : GALLERY_PAGE);
+const adminPage = () => (packsOn() ? PACKS_PAGE : GALLERY_PAGE);
 
 // حد فتح باكج: الأدمن بيوصله على طول، والناس بتختار الأول عايزة كام ستيكر (5، 10، 15...) على حسب العدد اللي موجود
 async function showPack(who, src, offset = 0) {
@@ -627,7 +629,7 @@ async function sendPortion(who, src, offset, n, one = false) {
   if (offset >= all.length) offset = 0;
   await clearMenu(who.jid);
   const list = who.admin ? byCreator(all).flat() : all; // الأدمن: ستيكرات كل شخص ورا بعض
-  const most = !who.admin ? PACK_MAX : one ? GALLERY_PAGE : adminPage();
+  const most = !who.admin ? PACKS_PAGE : one ? GALLERY_PAGE : adminPage();
   const page = list.slice(offset, offset + Math.min(Math.max(1, n), most));
   const packs = await sendStickers(who, page, { info: who.admin, name: titleOf(src), one });
 
@@ -640,9 +642,9 @@ async function sendPortion(who, src, offset, n, one = false) {
   } else if (left > 0) {
     options.push(...countOptions(src, next, left));
   }
-  const withSound = packs.some((p) => p.stickers[0].ogg);
+  const withSound = packs.some((p) => p.sound);
   if (packs.length) options.push({ id: `po:${src}:${offset}:${page.length}`, title: B.oneByOne });
-  if (withSound && who.admin && !db.setting('packOk')) options.push({ id: 'adm:packtest', title: B.noPackSound });
+  if (withSound && who.admin && db.setting('packTest')?.basic !== 'ok') options.push({ id: 'adm:packtest', title: B.packTrouble });
   if (who.admin) options.push({ id: `adm:delq:${src === 'panel' ? 'all' : src}`, title: B.delPick });
   const rest = left > 0 ? fill(who.admin ? T.moreLeft : T.howManyMore, { n: left }) : T.allShown;
   const about = withSound ? T.packSent : packs.length ? T.packSentSilent : '';
@@ -653,43 +655,45 @@ const stickerInfo = (s) =>
   fill(T.stickerInfo, { n: db.num(s), pack: db.packName(s.pack), date: dateOf(s), creator: creatorLine(s) }) +
   (s.name ? `\n🏷 ${s.name}` : '');
 
-// أكتر من ستيكر = باكدج واتساب والصوت جوه كل ستيكر، وستيكر واحد بس = بيتبعت لوحده.
+// 3 ستيكرات أو أكتر = باكدج واتساب والصوت جوه كل ستيكر، وأقل من كده بيتبعتوا لوحدهم (واتساب ما بيقبلش باكدج أقل من 3).
 // one = واحد واحد من غير باكدج. info (للأدمن) = ستيكرات كل شخص في باكدج لوحدها، وتحتها اسمه ورقمه.
 // أي ستيكر ما ينفعش يدخل الباكدج بيتبعت لوحده، فمفيش ستيكر بينقص. بيرجّع الباكدجات اللي اتبعتت
 async function sendStickers(who, list, { info = false, name = '', one = false } = {}) {
   if (info) await resolvePhones(list);
-  if (one || list.length < 2 || !packsOn()) {
+  if (one || list.length < PACK_MIN || !packsOn()) {
     await sendOneByOne(who, list, info);
     return [];
   }
-  const groups = (info ? byCreator(list) : [list]).map((g) => {
-    const { packs, alone } = packParts(g);
-    const title = (i) => `${stickerName()} • ${name}${packs.length > 1 ? ` (${i + 1})` : ''}`.slice(0, 120);
-    const publisher = info ? g[0].ownerName || '؟' : name;
-    return { packs: packs.map((stickers, i) => packOf(title(i), publisher, stickers)), alone };
-  });
+  const plans = planPacks((info ? byCreator(list) : [list]).map((g) => ({
+    title: `${stickerName()} • ${info ? g[0].ownerName || '؟' : name}`,
+    list: g,
+  })));
   // الباكدج الكبير اللي لسه ما اترفعش بياخد وقت، فنقوله
-  const fresh = groups.flatMap((g) => g.packs).filter((p) => !cachedPack(p));
-  if (fresh.reduce((sum, p) => sum + p.bytes, 0) > 2 * 1024 * 1024) {
-    await say(who.jid, fill(T.packWait, { n: fresh.reduce((sum, p) => sum + p.stickers.length, 0) }));
+  const fresh = plans.flatMap((g) => g.packs).filter((p) => !p.ready);
+  if (fresh.reduce((sum, p) => sum + p.bytes, 0) / uploadSpeed() > 6) {
+    const n = fresh.reduce((sum, p) => sum + p.list.length, 0);
+    const packs = fresh.length === 2 ? 'باكدجين' : `${fresh.length} باكدجات`;
+    await say(who.jid, fill(fresh.length > 1 ? T.packWaitMany : T.packWait, { n, packs }));
   }
   const done = [];
-  for (const { packs, alone } of groups) {
-    for (const p of packs) {
-      const from = p.stickers.map((x) => x.s);
+  for (const plan of plans) {
+    for (const p of plan.packs) {
+      let took;
       try {
-        await sendPack(who, p);
-        done.push(p);
+        took = await sendPack(who, p);
       } catch (e) {
+        packCache.delete(plan.key); // المرة الجاية نعمله من الأول
         console.error('❌ الباكدج ما اتبعتش، هيتبعتوا واحد واحد:', e.message);
         await say(who.jid, T.packFailed);
-        await sendOneByOne(who, from, info);
+        await sendOneByOne(who, p.list, info);
         continue;
       }
-      if (info) await say(who.jid, packInfo(from));
+      done.push(p);
+      if (info) await say(who.jid, packInfo(p.list) + (took ? `\n⏱ ${took}` : ''));
       await sleep(700);
     }
-    await sendOneByOne(who, alone, info);
+    if (plan.packs.length && plan.alone.length) await say(who.jid, T.packAlone);
+    await sendOneByOne(who, plan.alone, info);
   }
   return done;
 }
@@ -729,176 +733,314 @@ function byCreator(list) {
 // ---------- الباكدج: رسالة واحدة فيها كل الستيكرات بأصواتها (stickerpack.js)
 const PACKS_OK = packSupported();
 // /stickerpack off = المعرض يرجع يبعت واحد واحد
-const packsOn = () => PACKS_OK && db.setting('soundPacks', true);
-// الصوت بيتحط جوه الباكدج بأنهي طريقة: رقم من FORMATS (/packtest)، أو طريقة اتعلمها من باكدج الأدمن بعته
-const packFormat = () => {
-  const f = db.setting('packFormat', 1);
-  return (f && typeof f === 'object' ? f : FORMATS[f]) || FORMATS[1];
-};
+const packsOn = () => PACKS_OK && db.setting('packs', true);
 // واتساب عايز إيموجي لكل ستيكر في الباكدج: بناخده من اسم الباكج (😂 ميمز مصرية ← 😂)
 const emojiOf = (name) => String(name).match(/\p{Extended_Pictographic}\uFE0F?/u)?.[0] || '🔊';
+const bytesOf = (files) => files.reduce((sum, f) => sum + f.webp.length + (f.ogg?.length || 0), 0);
 
-/** يقسم الستيكرات: packs = اللي هيتبعتوا في باكدجات، وalone = اللي هيتبعتوا لوحدهم */
-function packParts(list, label = labelOf) {
-  const packs = [];
-  const alone = [];
-  const files = [];
-  for (const s of list) {
-    try {
-      const webp = readFileSync(db.file(s.id, 'webp'));
-      const ogg = s.sound === false ? null : readFileSync(db.file(s.id, 'ogg'));
-      files.push({ s, webp, ogg, animated: webpInfo(webp).animated });
-    } catch {
-      alone.push(s); // فيه مشكلة في ملفه: ما نوقفش الباقيين علشانه
-    }
-  }
-  // اللي من غير صوت (ستيكرات قديمة) لوحدهم، علشان باكدج الصوت كله يبقى بصوت
-  for (const group of [files.filter((f) => f.ogg), files.filter((f) => !f.ogg)]) {
-    // الباكدج لازم كله متحرك أو كله ثابت: لو فيه الاتنين، الصورة الثابتة بتتحط كفريمين زي بعض وشكلها ما بيتغيّرش
-    const animated = group.some((f) => f.animated);
-    let part = [];
-    let bytes = 0;
-    const close = () => {
-      if (part.length > 1) packs.push(part);
-      else alone.push(...part.map((p) => p.s));
-      part = [];
-      bytes = 0;
-    };
-    for (const { s, webp: file, ogg, animated: moves } of group) {
-      let webp;
-      try {
-        webp = labelSticker(animated && !moves ? stillToAnimated(file) : file, ogg, label(s));
-      } catch {
-        // ملف الصورة مش سليم
-      }
-      if (!webp || Math.max(webp.length, ogg?.length || 0) > FILE_MAX_BYTES) {
-        alone.push(s);
-        continue;
-      }
-      const size = webp.length + (ogg?.length || 0);
-      if (part.length === PACK_MAX || bytes + size > PACK_MAX_BYTES) close();
-      part.push({ s, webp, ogg, animated, emojis: [emojiOf(db.packName(s.pack))], waveform: Buffer.from(s.waveform || '', 'base64') });
-      bytes += size;
-    }
-    close();
-  }
-  return { packs, alone };
+// سرعة رفع النت (بايت في الثانية): بنقيسها من كل ملف بيترفع، علشان الباكدج ما ياخدش أكتر من دقيقة
+const PACK_SECONDS = 45;
+const SPEED_FILE = join(DATA_DIR, 'speed.json');
+let speed = 0;
+try {
+  speed = Number(JSON.parse(readFileSync(SPEED_FILE, 'utf8')).speed) || 0;
+} catch {
+  // لسه ما اتقاستش
 }
-
-// نفس الستيكرات بنفس الأصوات والأسماء = نفس الباكدج، فمش بنرفعه تاني لمدة 12 ساعة
-const packCache = new Map(); // key -> { at, pack: Promise }
-const PACK_CACHE_MS = 12 * 60 * 60 * 1000;
-function packOf(name, publisher, stickers, format = packFormat()) {
-  const files = stickers.map((x) => [sha256(x.webp), x.ogg && sha256(x.ogg)]);
-  return {
-    name,
-    publisher,
-    stickers,
-    format,
-    bytes: stickers.reduce((sum, x) => sum + x.webp.length + (x.ogg?.length || 0), 0),
-    key: sha256(JSON.stringify([name, publisher, format, files])),
-  };
-}
-function cachedPack({ key }) {
-  const hit = packCache.get(key);
-  if (hit && Date.now() - hit.at > PACK_CACHE_MS) packCache.delete(key);
-  return packCache.get(key)?.pack;
-}
-async function sendPack(who, p) {
-  let pack = cachedPack(p);
-  if (!pack) {
-    pack = makeStickerPack(sock, { ...p, logger });
-    packCache.set(p.key, { at: Date.now(), pack });
-    pack.catch(() => packCache.delete(p.key));
-    if (packCache.size > 200) packCache.delete(packCache.keys().next().value);
-  }
-  keep(await sendStickerPack(sock, who.jid, await pack));
-  console.log(`📦 باكدج «${p.name}» (${p.stickers.length} ستيكر) اتبعت لـ ${who.name}`);
-}
-
-// /packtest: نفس الباكدج بكذا طريقة للصوت، علشان الأدمن يشوف أنهي واحدة موبايله بيشغّل صوتها
-const testLabel = (n) => `${stickerName()} · تجربة ${n}`;
-const testNoOf = (webp) => {
+const uploadSpeed = () => speed || 150 * 1024;
+function measureSpeed(bytes, ms) {
+  if (bytes < 100 * 1024) return; // ملف صغير ما بيبيّنش السرعة
+  const now = (bytes * 1000) / Math.max(1, ms);
+  speed += (now - speed) * (!speed ? 1 : bytes > 1024 * 1024 ? 0.7 : 0.3); // الملف الكبير قياسه أدق
   try {
-    return readExif(webp)?.['sticker-pack-name']?.match(/ · تجربة (\d+)$/)?.[1];
+    writeFileSync(SPEED_FILE, JSON.stringify({ speed: Math.round(speed) }));
   } catch {
-    return null;
+    // مش مهم، هنقيسها تاني
   }
-};
-async function packTest(who) {
-  if (!PACKS_OK) return say(who.jid, T.packsBroken);
-  const tests = Object.keys(FORMATS);
-  // أقصر أصوات: علشان لو تجربة ما طلّعتش صوت ما يبقاش السبب إن الصوت طويل
-  const list = db.stickers().filter((s) => s.sound !== false).sort((a, b) => (a.seconds || 60) - (b.seconds || 60));
-  if (list.length < 2) return say(who.jid, T.packTestFew);
-  await say(who.jid, fill(T.packTestIntro, { n: tests.length }));
-  for (const [i, n] of tests.entries()) {
-    const pair = list.length >= 2 * tests.length ? list.slice(2 * i, 2 * i + 2) : list.slice(0, 2);
-    const { packs: [stickers] } = packParts(pair, (s) => ({ ...labelOf(s), name: testLabel(n) }));
-    try {
-      if (!stickers) throw new Error('الستيكرات دي ما تنفعش في باكدج');
-      await sendPack(who, packOf(testLabel(n), fill(B.packTry, { n }), stickers, FORMATS[n]));
-    } catch (e) {
-      await say(who.jid, `❌ تجربة ${n} ما اتبعتتش: ${e.message}`);
+}
+// أول مرة بس: بنرفع ستيكر من المعرض من غير ما نبعته لحد، علشان نعرف السرعة قبل أول باكدج
+async function learnSpeed() {
+  const s = !speed && packsOn() && db.stickers().find((x) => x.animated !== false);
+  if (!s) return;
+  try {
+    await prepareWAMessageMedia({ sticker: readFileSync(db.file(s.id, 'webp')) }, { upload: sock.waUploadToServer });
+  } catch (e) {
+    console.error('ℹ️ سرعة النت ما اتقاستش:', e.message);
+  }
+}
+
+/** ستيكر جاهز للباكدج: { s, webp, ogg, animated, emojis, waveform }، وwhy = ليه ما ينفعش يدخله (null = ينفع) */
+function packFile(s) {
+  try {
+    const ogg = s.sound === false ? null : readFileSync(db.file(s.id, 'ogg'));
+    const webp = labelSticker(readFileSync(db.file(s.id, 'webp')), ogg, labelOf(s));
+    return {
+      s,
+      webp,
+      ogg,
+      animated: webpInfo(webp).animated,
+      emojis: [emojiOf(db.packName(s.pack))],
+      waveform: Buffer.from(s.waveform || '', 'base64'),
+      why: packProblem({ webp, ogg }),
+    };
+  } catch {
+    return { s, why: 'broken' }; // فيه مشكلة في ملفه: ما نوقفش الباقيين علشانه
+  }
+}
+// صورة ثابتة تنفع في باكدج متحرك: نفس الصورة مرتين ورا بعض، وشكلها ما بيتغيّرش
+const moving = (f) => (f.animated ? f : { ...f, webp: labelSticker(stillToAnimated(f.webp), f.ogg, labelOf(f.s)), animated: true });
+
+/** يقسم الستيكرات باكدجات قد بعض، علشان ما يفضلش ستيكر أو اتنين لوحدهم في الآخر */
+function split(files, maxBytes) {
+  const most = Math.floor(files.length / PACK_MIN);
+  for (let n = Math.ceil(files.length / PACK_MAX); ; n++) {
+    const at = (i) => Math.round((i * files.length) / n);
+    const parts = Array.from({ length: n }, (_, i) => files.slice(at(i), at(i + 1)));
+    if (n >= most || parts.every((p) => bytesOf(p) <= maxBytes)) return parts;
+  }
+}
+
+/**
+ * groups: [{ title, list }] ← [{ packs: [{ title, list, sound, bytes, files, ready }], alone: [ستيكرات لوحدها], key }]
+ * نفس الستيكرات بنفس الأصوات والأسماء = نفس الباكدجات، فمش بنرفعها تاني لمدة 12 ساعة.
+ */
+const packCache = new Map(); // key -> plan
+const PACK_CACHE_MS = 12 * 60 * 60 * 1000;
+function planPacks(groups) {
+  const extras = db.setting('packTest')?.extras === 'ok'; // اتجرّبوا واشتغلوا: الصوت الطويل والصور الثابتة
+  const plans = groups.map(({ title, list }) => {
+    const files = list.map(packFile);
+    const key = sha256(JSON.stringify([title, extras, files.map((f) => [f.webp && sha256(f.webp), f.ogg && sha256(f.ogg), f.emojis])]));
+    const hit = packCache.get(key);
+    if (hit && Date.now() - hit.at < PACK_CACHE_MS) return hit;
+    const good = files.filter((f) => !f.why || (extras && f.why === 'long'));
+    // الباكدج لازم كله متحرك أو كله ثابت، واللي من غير صوت (ستيكرات قديمة) لوحدهم علشان باكدج الصوت كله يبقى بصوت
+    const kinds = [[true, true], [true, false], [false, true], [false, false]].map(([sound, animated]) =>
+      good.filter((f) => Boolean(f.ogg) === sound && f.animated === animated));
+    if (extras && kinds[0].length) {
+      kinds[0] = good.filter((f) => f.ogg).map(moving);
+      kinds[1] = [];
     }
-    await sleep(700);
+    return { title, list, key, at: Date.now(), kinds: kinds.filter((k) => k.length >= PACK_MIN) };
+  });
+  const fresh = plans.filter((p) => p.kinds);
+
+  // لو اللي هيترفع أكتر من اللي النت يقدر عليه: ناخد نسخة أخف من الستيكرات التقيلة، وبعدها نقسم باكدجات أصغر
+  const files = fresh.flatMap((p) => p.kinds.flat());
+  const budget = uploadSpeed() * PACK_SECONDS;
+  let total = bytesOf(files);
+  for (const f of [...files].sort((a, b) => b.webp.length - a.webp.length)) {
+    if (total <= budget) break;
+    const light = f.animated && lighter(f.webp);
+    if (!light) continue;
+    total -= f.webp.length - light.length;
+    f.webp = light;
   }
-  return menu(who, T.packTestAsk, [
-    ...tests.map((n) => ({ id: `adm:pf:${n}`, title: fill(B.packTry, { n }) })),
-    { id: 'adm:pf:0', title: B.packNone },
+  const maxBytes = Math.min(PACK_MAX_BYTES, Math.max(1.5 * 1024 * 1024, budget));
+  for (const p of fresh) {
+    const parts = p.kinds.flatMap((k) => split(k, maxBytes));
+    p.packs = parts.map((part, i) => ({
+      title: `${p.title.slice(0, 110)}${parts.length > 1 ? ` (${i + 1})` : ''}`,
+      list: part.map((f) => f.s),
+      sound: Boolean(part[0].ogg),
+      bytes: bytesOf(part),
+      files: part,
+      ready: null, // Promise لرسالة الباكدج بعد ما يترفع
+    }));
+    const inside = new Set(p.packs.flatMap((x) => x.list));
+    p.alone = p.list.filter((s) => !inside.has(s));
+    delete p.kinds;
+    packCache.set(p.key, p);
+    if (packCache.size > 50) packCache.delete(packCache.keys().next().value);
+  }
+  return plans;
+}
+
+// يرفع الباكدج (لو لسه ما اترفعش) ويبعته. بيرجّع حجمه والوقت اللي خده في الرفع
+async function sendPack(who, p) {
+  const from = Date.now();
+  const cached = Boolean(p.ready);
+  p.ready ??= makeStickerPack(sock, { name: p.title, stickers: p.files, logger }).then(
+    (message) => {
+      p.files = null; // اترفع خلاص، فمش محتاجين ملفاته في الذاكرة
+      return message;
+    },
+    (e) => {
+      p.ready = null;
+      throw e;
+    },
+  );
+  const message = await p.ready;
+  const took = `${(p.bytes / 1024 / 1024).toFixed(1)} ميجا في ${Math.max(1, Math.round((Date.now() - from) / 1000))} ثانية`;
+  keep(await sendStickerPack(sock, who.jid, message));
+  console.log(`📦 باكدج «${p.title}» (${p.list.length} ستيكر${cached ? '' : `، ${took}`}) اتبعت لـ ${who.name}`);
+  return cached ? '' : took;
+}
+
+// ---------- /packtest: باكدج صغير وسؤال واحد: فتح وصوته اشتغل؟
+//   basic  = 3 ستيكرات من المعرض، بنفس الطريقة اللي بيتبعت بيها أي باكدج
+//   extras = لو اشتغل: صوت أطول من 30 ثانية وصور ثابتة. لو اشتغلوا بيدخلوا الباكدجات هم كمان
+// ولو ما اشتغلش بنشوف المشكلة فين، بباكدج صوت واتساب نفسه اللي عامله (الأدمن بعته للبوت قبل كده):
+//   real = هو نفسه من غير تغيير، copy = نفس ستيكراته بس البوت اللي عمل الباكدج، pics = صورنا بأصواته
+const DEBUG_DIR = join(DATA_DIR, 'debug');
+const heardIn = new Map(); // jid الأدمن -> { step, sounds, pictures } علشان نعرف ستيكر التجربة لو بعتهولنا
+
+/** آخر باكدج بصوت واتساب نفسه عامله من اللي الأدمن بعتهم للبوت: { raw, wrap, zip }، أو null */
+function savedPack() {
+  const names = existsSync(DEBUG_DIR) ? readdirSync(DEBUG_DIR).filter((f) => /^pack-\d+\.json$/.test(f)).sort().reverse() : [];
+  for (const f of names) {
+    try {
+      const { raw, wrap, name, ours } = JSON.parse(readFileSync(join(DEBUG_DIR, f), 'utf8'));
+      if (!wrap || ours || String(name).startsWith(stickerName())) continue; // من غير صوت، أو باكدج البوت اللي عامله
+      const pack = { raw: Buffer.from(raw, 'base64'), wrap, zip: readFileSync(join(DEBUG_DIR, f.replace('.json', '.zip'))) };
+      if (openPack(pack.raw, pack.zip).some((s) => s.ogg)) return pack;
+    } catch {
+      // ملف ناقص: نشوف اللي قبله
+    }
+  }
+  return null;
+}
+
+const galleryFiles = () => db.stickers().map(packFile).filter((f) => f.ogg);
+const basicFiles = () => galleryFiles().filter((f) => !f.why && f.animated).sort((a, b) => a.ogg.length - b.ogg.length).slice(0, PACK_MIN);
+function extraFiles() {
+  const all = galleryFiles();
+  const long = all.filter((f) => f.why === 'long').slice(0, 2);
+  const still = all.filter((f) => !f.why && !f.animated).slice(0, 2);
+  const extra = [...long, ...still];
+  return extra.length ? [...extra, ...basicFiles()].slice(0, Math.max(PACK_MIN, extra.length + 1)).map(moving) : [];
+}
+
+/** ستيكرات التجربة ورسالتها. من غير ستيكرات = التجربة دي مش هتنفع دلوقتي */
+async function testPack(step) {
+  const build = async (stickers) => ({
+    stickers,
+    message: stickers.length >= PACK_MIN && (await makeStickerPack(sock, { name: `${stickerName()} • 🧪`, stickers, logger })),
+  });
+  if (step === 'basic') return build(basicFiles());
+  if (step === 'extras') return build(extraFiles());
+  const real = savedPack();
+  if (!real) return { stickers: [] };
+  const theirs = openPack(real.raw, real.zip).filter((s) => s.ogg);
+  if (step === 'real') {
+    // واتساب بيمسح ملف الباكدج من عنده بعد فترة: لو اتمسح مش هينفع يتبعت زي ما هو
+    const message = samePack(real);
+    const alive = await downloadContentFromMessage(message, 'sticker-pack').then((file) => file.destroy?.() || true, () => false);
+    return { stickers: theirs, message: alive && message };
+  }
+  if (step === 'copy') return build(theirs.slice(0, PACK_MAX));
+  return build(basicFiles().map((f, i) => {
+    const { ogg, waveform } = theirs[i % theirs.length];
+    return { ...f, ogg, waveform, webp: labelSticker(f.webp, ogg, labelOf(f.s)) };
+  }));
+}
+
+async function packTest(who, step = 'basic') {
+  if (!PACKS_OK) return say(who.jid, T.packsBroken);
+  if (step === 'basic') await say(who.jid, T.packTestIntro);
+  let stickers = [];
+  let message;
+  try {
+    ({ stickers, message } = await testPack(step));
+    if (message) keep(await sendStickerPack(sock, who.jid, message));
+  } catch (e) {
+    return say(who.jid, `❌ ${e.message}`);
+  }
+  if (!message && step === 'basic') return say(who.jid, T.packTestFew);
+  if (!message) return step === 'real' ? packTest(who, 'copy') : packTestDone(who);
+  db.setSetting('packTest', { ...(step !== 'basic' && db.setting('packTest')), step });
+  heardIn.set(who.jid, {
+    step,
+    sounds: new Set(stickers.map((f) => f.ogg && sha256(f.ogg))),
+    pictures: new Set(stickers.map((f) => pictureId(f.webp))),
+  });
+  return menu(who, step === 'basic' ? T.packTestAsk : T.packTestAskMore, [
+    { id: `adm:pt:${step}:ok`, title: B.testSound },
+    { id: `adm:pt:${step}:silent`, title: B.testSilent },
+    { id: `adm:pt:${step}:shut`, title: B.testShut },
   ]);
 }
 
-// الأدمن بعت باكدج: نشوف الصوت متحط فيه إزاي، ولو فيه صوت نعمل باكدجاتنا زيه
-async function onPack(who, p) {
-  const info = describePack(p);
-  const sound = (info?.stickers || []).filter((s) => s.audio).length;
-  await say(who.jid, fill(T.packRead, { name: p.name || '؟', count: p.stickers?.length || 0, sound }));
-  const format = formatOf(info, p.stickerPackOrigin);
-  const same = format && ['wrap', 'naming', 'ext', 'mime'].every((k) => format[k] === packFormat()[k]);
-  if (same) {
-    await say(who.jid, T.packSame); // باكدج من بتوعنا، أو معمول زيهم بالظبط
-  } else if (format) {
-    db.setSetting('packFormat', format);
-    db.setSetting('soundPacks', true);
-    await say(who.jid, T.packLearned);
-  } else if (sound) {
-    await say(who.jid, T.packOtherSound);
+// الرد على تجربة: من الاختيارات، أو لوحده لو الأدمن دوس على ستيكر من الباكدج فاتبعت هنا
+async function packTestAnswer(who, step, answer) {
+  const results = { ...db.setting('packTest') };
+  if (results.step !== step) return; // رد على تجربة قديمة
+  delete results.step;
+  heardIn.delete(who.jid);
+  results[step] = answer;
+  db.setSetting('packTest', results);
+  const ok = answer === 'ok';
+  if (step === 'basic') db.setSetting('packs', ok);
+  const next = { basic: ok ? 'extras' : 'real', real: ok ? 'copy' : null, copy: ok ? 'pics' : null }[step];
+  if (next === 'real' && !savedPack()) {
+    db.setSetting('packTest', { ...results, step: 'send' }); // مستنيين باكدج واتساب عامله
+    return say(who.jid, T.packTestSend);
   }
-  // تفاصيل الباكدج: بتتحفظ في data/debug علشان لو احتجنا نصلّح حاجة
-  const report = { ...info, name: p.name, origin: p.stickerPackOrigin, tray: p.trayIconFileName, format, raw: rawPack(p) };
-  const file = join(DATA_DIR, 'debug', `pack-${Date.now()}`);
-  mkdirSync(join(DATA_DIR, 'debug'), { recursive: true });
+  return next ? packTest(who, next) : packTestDone(who);
+}
+
+async function packTestDone(who) {
+  const { step, ...results } = db.setting('packTest') || {};
+  db.setSetting('packTest', results);
+  const back = [{ id: 'gal', title: B.gallery }, { id: 'adm', title: B.admBack }];
+  if (results.basic === 'ok') return menu(who, T.packTestOk, back);
+  const real = savedPack();
+  await say(who.jid, fill(T.packTestReport, {
+    version: VERSION,
+    results: Object.entries(results).map(([k, v]) => `${k}: ${v}`).join('، '),
+    details: JSON.stringify({ ours: basicFiles().map(sizesOf), real: real && describePack(real, real.zip), speed: Math.round(uploadSpeed() / 1024) }),
+  }));
+  return menu(who, T.packTestBad, back);
+}
+
+// الأدمن بعت باكدج: بنحفظ تفاصيله في data/debug علشان نقارن باكدجاتنا بيه
+async function onPack(who, p) {
+  const got = rawPack(p);
+  let zip;
+  let stickers;
+  let details;
   try {
     const parts = [];
     for await (const part of await downloadContentFromMessage(p, 'sticker-pack')) parts.push(part);
-    report.files = zipNames(Buffer.concat(parts));
-    writeFileSync(`${file}.zip`, Buffer.concat(parts));
+    zip = Buffer.concat(parts);
+    stickers = openPack(got.raw, zip);
+    details = describePack(got, zip);
   } catch (e) {
-    report.files = `❌ ${e.message}`;
+    return say(who.jid, fill(T.packUnreadable, { error: e.message }));
   }
-  writeFileSync(`${file}.json`, JSON.stringify(report, null, 1));
-  const first = info?.stickers.find((s) => s.audio) || info?.stickers[0];
-  const details = JSON.stringify({ wrap: info?.wrap, origin: report.origin, fields: info?.fields, tray: report.tray, sticker: first, files: [report.files].flat().slice(0, 3) });
-  await say(who.jid, fill(T.packDetails, { details }));
+  const sound = stickers.filter((s) => s.ogg).length;
+  const ours = String(p.name).startsWith(stickerName());
+  const file = join(DEBUG_DIR, `pack-${Date.now()}`);
+  mkdirSync(DEBUG_DIR, { recursive: true });
+  writeFileSync(`${file}.zip`, zip);
+  writeFileSync(`${file}.json`, JSON.stringify({ name: p.name, ours, ...details, raw: got.raw.toString('base64') }, null, 1));
+  await say(who.jid, fill(T.packRead, { name: p.name || '؟', count: stickers.length, sound }));
+  if (sound) await say(who.jid, sameAsOurs(got, stickers) ? T.packSame : T.packOther);
+  await say(who.jid, fill(T.packDetails, { details: JSON.stringify(details) }));
+  if (db.setting('packTest')?.step === 'send' && savedPack()) return packTest(who, 'real'); // كنا مستنيينه علشان نكمّل التجربة
 }
 
 // حد دوس على ستيكر جوه الباكدج فاتبعت للبوت من غير صوته (واتساب عنده ما خدش الصوت من الباكدج):
 // نبعتهوله بصوته. بنعرفه من الصورة نفسها، فبيشتغل حتى لو الاسم اللي عليه اتغيّر
-const pictures = new Map(); // id الستيكر -> بصمة صورته
+const pictures = new Map(); // id الستيكر -> بصمات صورته: الأصلية، والأخف اللي بتدخل الباكدج لو النت بطيء
+function picturesOf(s) {
+  if (!pictures.has(s.id)) {
+    try {
+      const file = readFileSync(db.file(s.id, 'webp'));
+      pictures.set(s.id, [file, lighter(file)].filter(Boolean).map(pictureId));
+    } catch {
+      return [];
+    }
+  }
+  return pictures.get(s.id);
+}
 function stickerByPicture(webp) {
   const id = pictureId(webp);
-  return db.stickers().find((s) => {
-    if (s.sound === false) return false;
-    if (!pictures.has(s.id)) {
-      try {
-        pictures.set(s.id, pictureId(readFileSync(db.file(s.id, 'webp'))));
-      } catch {
-        return false;
-      }
-    }
-    return pictures.get(s.id) === id;
-  });
+  const same = db.stickers().filter((s) => s.sound !== false && picturesOf(s).includes(id));
+  if (same.length < 2) return same[0];
+  // نفس الفيديو معمول منه كذا ستيكر بأصوات مختلفة: بصمة صوته مكتوبة في بيانات الستيكر
+  const sound = readExif(webp)?.['sound-sha256'];
+  return same.find((s) => soundShaOf(s) === sound) || same[0];
 }
 async function silentFromPack(who, msg) {
   let webp;
@@ -909,9 +1051,10 @@ async function silentFromPack(who, msg) {
   } catch {
     return false; // مش قادرين ننزّله أو مش WebP: يبقى مش بتاعنا
   }
-  const test = testNoOf(webp);
-  if (test) {
-    await say(who.jid, fill(T.packTestSilent, { n: test }));
+  const test = heardIn.get(who.jid);
+  if (test?.pictures.has(pictureId(webp))) {
+    await say(who.jid, T.packTestSilent);
+    await packTestAnswer(who, test.step, 'silent');
     return true;
   }
   if (!s) return false;
@@ -1237,17 +1380,9 @@ async function adminAct(who, action, p1, p2) {
       return menu(who, fill(T.packsInfo, { list }), [{ id: 'adm', title: B.admBack }, { id: 'home', title: B.home }]);
     }
     case 'packtest': return packTest(who);
-    case 'pf': // رد على /packtest: أنهي طريقة الصوت اشتغل فيها
-      if (!FORMATS[p1]) {
-        db.setSetting('soundPacks', false);
-        return say(who.jid, T.packTestNone);
-      }
-      db.setSetting('packFormat', Number(p1));
-      db.setSetting('soundPacks', true);
-      db.setSetting('packOk', true);
-      return menu(who, fill(T.packTestOk, { n: p1 }), [{ id: 'gal', title: B.gallery }, { id: 'adm', title: B.admBack }]);
+    case 'pt': return packTestAnswer(who, p1, p2);
     case 'packmode':
-      db.setSetting('soundPacks', !db.setting('soundPacks', true));
+      db.setSetting('packs', !db.setting('packs', true));
       return adminAct(who, 'settings');
     case 'settings':
       return menu(who, fill(T.settings, {
@@ -1318,7 +1453,7 @@ async function adminCommand(who, text) {
     case '/packtest': return packTest(who);
     case '/stickerpack': {
       const on = { on: true, off: false }[arg.toLowerCase()];
-      if (on !== undefined) db.setSetting('soundPacks', on);
+      if (on !== undefined) db.setSetting('packs', on);
       return adminAct(who, 'settings');
     }
     case '/clean': {
@@ -1366,7 +1501,7 @@ async function adminCommand(who, text) {
           '/buttons ← شكل الاختيارات (تصويت، أزرار، قائمة، أرقام)\n' +
           '/stickername الاسم ← اللي بيظهر تحت الستيكر\n' +
           '/stickerpack on أو off ← المعرض يبعت باكدج واتساب ولا ستيكر ستيكر\n' +
-          '/packtest ← لو الباكدج جه من غير صوت: بيجرّب كذا طريقة للصوت\n' +
+          '/packtest ← لو الباكدج مش بيفتح أو من غير صوت: بيجرّب ويعرف المشكلة فين\n' +
           '/clean on أو off ← الاختيارات القديمة تتمسح ولا تفضل\n' +
           'امسح رقم ← تمسح أي ستيكر',
       );
@@ -1481,14 +1616,15 @@ async function onSticker(who, msg, sticker) {
   try {
     const webp = await downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
     item.animated = webpInfo(webp).animated; // وكمان بيتأكد إنه WebP فعلاً
-    const test = testNoOf(webp);
-    if (test) {
-      await say(who.jid, fill(T.packTestHeard, { n: test })); // ستيكر من /packtest، مش جديد
-      return askPack(who);
-    }
     writeFileSync(item.webp, webp);
     if (audio) {
       const sound = await downloadSound(audio);
+      const test = heardIn.get(who.jid);
+      if (test?.sounds.has(sha256(sound))) {
+        rmSync(item.webp, { force: true });
+        await say(who.jid, T.packTestHeard); // ستيكر من /packtest، مش جديد
+        return packTestAnswer(who, test.step, 'ok');
+      }
       const same = db.stickers().find((s) => soundShaOf(s) === sha256(sound));
       if (same) {
         rmSync(item.webp, { force: true });
@@ -1802,6 +1938,15 @@ async function start() {
     syncFullHistory: false,
     getMessage: async (key) => sent.get(key.id),
   });
+  // كل ملف بيترفع بنقيس منه سرعة النت
+  const upload = sock.waUploadToServer;
+  sock.waUploadToServer = async (file, options) => {
+    const { size } = statSync(file);
+    const from = Date.now();
+    const result = await upload(file, options);
+    measureSpeed(size, Date.now() - from);
+    return result;
+  };
   sock.ev.on('creds.update', saveCreds);
   sock.ev.on('lid-mapping.update', ({ lid, pn }) => {
     if (lid && pn) pnCache.set(jidNormalizedUser(lid), jidNormalizedUser(pn).split('@')[0]);
@@ -1827,6 +1972,7 @@ async function start() {
       pairingRequested = false;
       rmSync('qr.png', { force: true });
       console.log(`✅ البوت شغال على رقم ${jidNormalizedUser(sock.user.id).split('@')[0]}`);
+      learnSpeed();
     }
     if (connection === 'close') {
       const code = lastDisconnect?.error?.output?.statusCode;

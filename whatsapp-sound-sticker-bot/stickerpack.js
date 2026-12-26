@@ -6,39 +6,39 @@
 //   - الباكدج اللي فيه صوت بيتلف جوه audioStickerPackMessage (حقل 142)، زي ما ستيكر الصوت لوحده بيتلف
 //     جوه حقل 134. من غير اللفة دي الباكدج بيوصل بس الموبايل ما بياخدش الصوت.
 //   - mediatype="sticker_pack" على الرسالة نفسها، وده بيضيفه patch-baileys.js مع npm install
-// أول اتنين بنكتبهم هنا بإيدينا. الشكل ده من تعريفات رسايل واتساب الجديدة ومش متوثّق رسمي،
-// فممكن واتساب يغيّره في أي وقت (/packtest بيجرّب كذا طريقة).
+// أول اتنين بنكتبهم هنا بإيدينا. الشكل ده منقول من باكدج صوت حقيقي واتساب نفسه اللي عامله (أسماء
+// الملفات والخانات اللي موجودة واللي مش موجودة)، ومش متوثّق رسمي، فممكن واتساب يغيّره في أي وقت.
 import {
   MEDIA_HKDF_KEY_MAPPING,
   MEDIA_PATH_MAP,
-  generateMessageIDV2,
   generateWAMessageFromContent,
   getMediaKeys,
   proto,
 } from '@whiskeysockets/baileys';
-import { createCipheriv, createHash, createHmac, randomBytes } from 'node:crypto';
+import { createCipheriv, createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { crc32 } from 'node:zlib';
-import { AUDIO_MIME, field, fieldsOf } from './soundsticker.js';
+import { crc32, inflateRawSync } from 'node:zlib';
+import { AUDIO_MIME, field, fieldsOf, oggInfo, webpInfo } from './soundsticker.js';
 
-export const PACK_MAX = 60; // أكتر عدد ستيكرات في الباكدج الواحد
-export const PACK_MAX_BYTES = 16 * 1024 * 1024; // أكبر من كده بيتقسم باكدجين، علشان الرفع ما يطوّلش
-export const FILE_MAX_BYTES = 1000 * 1000; // أكبر ملف (ستيكر أو صوت) واتساب بيفتحه من الباكدج
+// حدود واتساب للباكدج، من صفحة المساعدة بتاعته (الآيفون ما بيفتحش باكدج بره الحدود دي):
+// من 3 لـ 30 ستيكر، كلهم متحركين أو كلهم ثابتين، ومقاسهم 512×512، والحركة أقصاها 10 ثواني
+export const PACK_MIN = 3;
+export const PACK_MAX = 30;
+export const PACK_MAX_BYTES = 9 * 1024 * 1024; // أكبر من كده بيتقسم باكدجين
+const SIZE = 512;
+const MAX_MS = 10_000;
+const ANIM_MAX_BYTES = 500 * 1024;
+const STILL_MAX_BYTES = 100 * 1024;
+const SOUND_MAX_BYTES = 1000 * 1000;
+const SOUND_MAX_SECONDS = 30; // أطول صوت في ستيكر الباكدج. الستيكر لوحده بيشتغل أطول من كده عادي
+const WRAP = 142;
 
-const ORIGIN = proto.Message.StickerPackMessage.StickerPackOrigin;
-/**
- * طرق حط الصوت جوه الباكدج. 1 هي الأساسية، والباقي بيتجرّب بـ /packtest لو هي ما اشتغلتش.
- * wrap: رقم الحقل اللي الباكدج بيتلف جواه (0 = من غير لفة)
- * naming: اسم ملف الصوت: sha = من بصمته، same = نفس اسم الستيكر
- */
-export const FORMATS = {
-  1: { wrap: 142, naming: 'sha', ext: 'ogg', mime: AUDIO_MIME, origin: ORIGIN.USER_CREATED },
-  2: { wrap: 142, naming: 'same', ext: 'ogg', mime: AUDIO_MIME, origin: ORIGIN.THIRD_PARTY },
-  3: { wrap: 0, naming: 'sha', ext: 'ogg', mime: AUDIO_MIME, origin: ORIGIN.USER_CREATED },
-};
+// أسماء الملفات جوه الباكدج زي ما واتساب بيسمّيها بالظبط
+const soundName = (ogg) => `${sha256(ogg).toString('hex')}.opus`;
+const stickerName = () => `${randomUUID()}${randomUUID().slice(8)}.webp`;
 
 MEDIA_PATH_MAP['sticker-pack'] ??= '/mms/sticker-pack';
 MEDIA_PATH_MAP['thumbnail-sticker-pack'] ??= '/mms/thumbnail-sticker-pack';
@@ -56,7 +56,6 @@ export function packSupported() {
 }
 
 const sha256 = (buf) => createHash('sha256').update(buf).digest();
-const fileNameOf = (buf, ext) => `${sha256(buf).toString('base64').replace(/\//g, '-')}.${ext}`;
 
 // ------------------------------------------------------------------ zip
 /** zip من غير ضغط، زي اللي واتساب بيعمله. entries: [{ name, data }] ونفس الاسم مرتين بيتحط مرة واحدة */
@@ -101,13 +100,26 @@ export function makeZip(entries) {
   return Buffer.concat([...locals, dir, end]);
 }
 
-/** أسماء الملفات اللي جوه zip */
-export function zipNames(zip) {
-  const names = [];
-  for (let i = zip.indexOf('PK\x01\x02'); i >= 0 && i + 46 <= zip.length; i = zip.indexOf('PK\x01\x02', i + 46)) {
-    names.push(zip.subarray(i + 46, i + 46 + zip.readUInt16LE(i + 28)).toString());
+/** الملفات اللي جوه zip بترتيبها: Map(الاسم -> { data, method, flags }) */
+export function unzip(zip) {
+  const files = new Map();
+  const end = zip.lastIndexOf('PK\x05\x06');
+  if (end < 0) throw new Error('not a zip');
+  let at = zip.readUInt32LE(end + 16);
+  for (let n = zip.readUInt16LE(end + 10); n > 0; n--) {
+    if (zip.readUInt32LE(at) !== 0x02014b50) throw new Error('damaged zip');
+    const [flags, method] = [zip.readUInt16LE(at + 8), zip.readUInt16LE(at + 10)];
+    const [size, full] = [zip.readUInt32LE(at + 20), zip.readUInt32LE(at + 24)];
+    const [name, extra, comment] = [zip.readUInt16LE(at + 28), zip.readUInt16LE(at + 30), zip.readUInt16LE(at + 32)];
+    const local = zip.readUInt32LE(at + 42);
+    const start = local + 30 + zip.readUInt16LE(local + 26) + zip.readUInt16LE(local + 28);
+    const raw = zip.subarray(start, start + size);
+    if (full > 20 * 1024 * 1024) throw new Error('a file in the zip is too big');
+    const data = method === 8 ? inflateRawSync(raw, { maxOutputLength: Math.max(1, full) }) : raw;
+    files.set(zip.subarray(at + 46, at + 46 + name).toString(), { data, method, flags });
+    at += 46 + name + extra + comment;
   }
-  return names;
+  return files;
 }
 
 // ------------------------------------------------------------------ رفع
@@ -125,7 +137,7 @@ async function upload(sock, data, mediaType, mediaKey = randomBytes(32)) {
     const res = await sock.waUploadToServer(path, {
       mediaType,
       fileEncSha256B64: fileEncSha256.toString('base64'),
-      timeoutMs: 120_000, // النت واقف خالص كل الوقت ده، مش مدة الرفع كلها
+      timeoutMs: 60_000, // النت واقف خالص كل الوقت ده، مش مدة الرفع كلها
     });
     if (!res?.directPath) throw new Error(`${mediaType} upload failed`);
     return { mediaKey, fileSha256: sha256(data), fileEncSha256, directPath: res.directPath, fileLength: data.length };
@@ -159,7 +171,7 @@ async function coverImages(webp) {
 
 // ------------------------------------------------------------------ الكتابة والقراية بشكل واتساب
 // الباكدجات اللي عملناها: بنفضل فاكرين صوت كل ستيكر، علشان لو موبايل طلب الرسالة تاني تتبعتله بصوتها
-const made = new Map(); // stickerPackId -> { wrap, audio: Map(اسم ملف الستيكر -> حقل الصوت جاهز) }
+const made = new Map(); // stickerPackId -> { wrap, audio: Map(اسم ملف الستيكر -> حقل الصوت جاهز) } أو { wrap, raw }
 const received = new Map(); // بصمة ملف باكدج وصلنا -> { bytes, wrap }
 let writing = null; // الباكدج اللي بيتكتب دلوقتي (الكتابة كلها بتحصل مرة واحدة من غير انتظار)
 
@@ -170,7 +182,7 @@ function installPatch() {
   const encodeSticker = StickerPackMessage.Sticker.encode;
   StickerPackMessage.Sticker.encode = function encode(sticker, writer) {
     const w = encodeSticker.call(this, sticker, writer);
-    const audio = writing?.audio.get(sticker?.fileName);
+    const audio = writing?.audio?.get(sticker?.fileName);
     if (audio) w.uint32((8 << 3) | 2).bytes(audio);
     return w;
   };
@@ -185,7 +197,7 @@ function installPatch() {
     const w = encodeMessage.call(this, rest, writer);
     writing = extra;
     try {
-      const bytes = Buffer.from(StickerPackMessage.encode(pack).finish());
+      const bytes = extra.raw || Buffer.from(StickerPackMessage.encode(pack).finish());
       if (extra.wrap) w.uint32((extra.wrap << 3) | 2).bytes(field(1, field(86, bytes)));
       else w.uint32((86 << 3) | 2).bytes(bytes);
     } finally {
@@ -216,7 +228,7 @@ function readPack(buf, message) {
   const pack = message.stickerPackMessage && top.find((f) => f.no === 86);
   if (pack) return remember(message.stickerPackMessage, pack.bytes, 0);
   for (const f of top) {
-    if (f.no <= KNOWN_FIELDS) continue;
+    if (f.no <= KNOWN_FIELDS || !f.bytes) continue;
     const inner = fieldsOf(f.bytes).find((x) => x.no === 1);
     const wrapped = inner && fieldsOf(inner.bytes).find((x) => x.no === 86);
     if (!wrapped) continue;
@@ -233,71 +245,81 @@ function remember(pack, bytes, wrap) {
 installPatch();
 
 // ------------------------------------------------------------------ عمل الباكدج
+/** ليه الستيكر ده ما ينفعش يدخل باكدج؟ null = ينفع. ('long' = العيب الوحيد إن صوته طويل) */
+export function packProblem({ webp, ogg }) {
+  const w = webpInfo(webp);
+  if (w.width !== SIZE || w.height !== SIZE) return 'size';
+  if (webp.length > (w.animated ? ANIM_MAX_BYTES : STILL_MAX_BYTES) || ogg?.length > SOUND_MAX_BYTES) return 'heavy';
+  if (w.ms > MAX_MS) return 'slow';
+  return ogg && !(oggInfo(ogg)?.seconds <= SOUND_MAX_SECONDS) ? 'long' : null;
+}
+
 /**
  * يعمل باكدج ويرفعه (من غير ما يبعته).
- * stickers: [{ webp, animated, emojis, ogg?, waveform? }] من 1 لـ PACK_MAX، وكل ملف أقل من FILE_MAX_BYTES.
- * كلهم متحركين أو كلهم ثابتين، وكل واحد ليه إيموجي على الأقل، وإلا الموبايل ممكن ما يعرضش الباكدج.
+ * stickers: [{ webp, animated, emojis, ogg?, waveform? }] من PACK_MIN لـ PACK_MAX، وكلهم متحركين أو كلهم
+ * ثابتين، وكل واحد ليه إيموجي على الأقل، وإلا الموبايل ممكن ما يعرضش الباكدج.
  */
-export async function makeStickerPack(sock, { name, publisher, stickers, format = FORMATS[1], logger }) {
-  if (!stickers.length || stickers.length > PACK_MAX) throw new Error(`a pack takes 1 to ${PACK_MAX} stickers`);
-  const packId = generateMessageIDV2();
+export async function makeStickerPack(sock, { name, stickers, logger }) {
+  if (stickers.length < PACK_MIN || stickers.length > PACK_MAX) {
+    throw new Error(`a pack takes ${PACK_MIN} to ${PACK_MAX} stickers, not ${stickers.length}`);
+  }
+  const packId = randomUUID();
   const { tray, trayExt, thumb } = await coverImages(stickers[0].webp);
   const trayIconFileName = `${packId}.${trayExt}`;
   const images = [];
   const sounds = [];
   const audio = new Map();
-  for (const s of stickers) {
-    s.fileName = fileNameOf(s.webp, 'webp');
-    images.push({ name: s.fileName, data: s.webp });
-    if (!s.ogg?.length) continue;
-    const audioName = format.naming === 'same' ? s.fileName.replace(/webp$/, format.ext) : fileNameOf(s.ogg, format.ext);
-    sounds.push({ name: audioName, data: s.ogg });
-    audio.set(s.fileName, Buffer.concat([
-      field(1, Buffer.from(audioName)),
-      field(2, sha256(s.ogg)),
-      field(3, Buffer.from(format.mime)),
-      ...(s.waveform?.length ? [field(4, s.waveform)] : []),
-    ]));
-  }
+  const list = stickers.map((s) => {
+    const fileName = stickerName();
+    images.push({ name: fileName, data: s.webp });
+    if (s.ogg?.length) {
+      const sound = soundName(s.ogg);
+      sounds.push({ name: sound, data: s.ogg });
+      audio.set(fileName, Buffer.concat([
+        field(1, Buffer.from(sound)),
+        field(2, sha256(s.ogg)),
+        field(3, Buffer.from(AUDIO_MIME)),
+        ...(s.waveform?.length ? [field(4, s.waveform)] : []),
+      ]));
+    }
+    return { fileName, isAnimated: Boolean(s.animated), emojis: s.emojis, isLottie: false, mimetype: 'image/webp' };
+  });
   const zip = makeZip([...images, ...sounds, { name: trayIconFileName, data: tray }]);
-  const up = await upload(sock, zip, 'sticker-pack');
-  const msg = {
+  const mediaKey = randomBytes(32);
+  const [up, small] = await Promise.all([
+    upload(sock, zip, 'sticker-pack', mediaKey),
+    thumb && upload(sock, thumb, 'thumbnail-sticker-pack', mediaKey).catch((e) => {
+      logger?.warn?.({ err: e.message }, 'sticker pack thumbnail upload failed');
+      return null;
+    }),
+  ]);
+  made.set(packId, { wrap: audio.size ? WRAP : 0, audio });
+  if (made.size > 500) made.delete(made.keys().next().value);
+  return proto.Message.StickerPackMessage.fromObject({
     stickerPackId: packId,
     name,
-    publisher,
-    packDescription: '',
-    stickers: stickers.map((s) => ({
-      fileName: s.fileName,
-      isAnimated: Boolean(s.animated),
-      emojis: s.emojis,
-      accessibilityLabel: '',
-      isLottie: false,
-      mimetype: 'image/webp',
-    })),
+    stickers: list,
     ...up,
     mediaKeyTimestamp: Math.floor(Date.now() / 1000),
     trayIconFileName,
+    ...(small && {
+      thumbnailDirectPath: small.directPath,
+      thumbnailSha256: small.fileSha256,
+      thumbnailEncSha256: small.fileEncSha256,
+      thumbnailHeight: THUMB,
+      thumbnailWidth: THUMB,
+      imageDataHash: sha256(thumb).toString('base64'),
+    }),
     stickerPackSize: zip.length,
-    stickerPackOrigin: format.origin ?? ORIGIN.USER_CREATED,
-  };
-  if (thumb) {
-    try {
-      const t = await upload(sock, thumb, 'thumbnail-sticker-pack', up.mediaKey);
-      Object.assign(msg, {
-        thumbnailDirectPath: t.directPath,
-        thumbnailSha256: t.fileSha256,
-        thumbnailEncSha256: t.fileEncSha256,
-        thumbnailHeight: THUMB,
-        thumbnailWidth: THUMB,
-        imageDataHash: sha256(thumb).toString('base64'),
-      });
-    } catch (e) {
-      logger?.warn?.({ err: e.message }, 'sticker pack thumbnail upload failed');
-    }
-  }
-  made.set(packId, { wrap: audio.size ? format.wrap : 0, audio });
-  if (made.size > 500) made.delete(made.keys().next().value);
-  return proto.Message.StickerPackMessage.fromObject(msg);
+    stickerPackOrigin: proto.Message.StickerPackMessage.StickerPackOrigin.USER_CREATED,
+  });
+}
+
+/** باكدج وصلنا قبل كده، يتبعت تاني بنفس بياناته بالظبط من غير أي تغيير (لتجربة /packtest) */
+export function samePack({ raw, wrap }) {
+  const pack = proto.Message.StickerPackMessage.decode(raw);
+  made.set(pack.stickerPackId, { wrap, raw });
+  return pack;
 }
 
 /** يبعت باكدج جاهز (نفس الباكدج ينفع يتبعت لكذا حد من غير ما يترفع تاني) */
@@ -308,41 +330,78 @@ export async function sendStickerPack(sock, jid, stickerPackMessage) {
 }
 
 // ------------------------------------------------------------------ قراية باكدج حد بعته
-/** الباكدج ده معمول إزاي: { wrap, fields, stickers: [{ fileName, mimetype, fields, audio? }] } */
-export function describePack(stickerPackMessage) {
+/** بيانات الباكدج زي ما وصلت بالظبط: { raw, wrap }، أو null */
+export function rawPack(stickerPackMessage) {
   const got = received.get(idOf(stickerPackMessage));
-  if (!got) return null;
-  const top = fieldsOf(got.bytes);
-  const text = (list, no) => list.find((f) => f.no === no)?.bytes.toString();
-  const numbers = (list) => [...new Set(list.map((f) => f.no))];
-  return {
-    wrap: got.wrap,
-    fields: numbers(top),
-    stickers: top.filter((f) => f.no === 4).map((f) => {
-      const s = fieldsOf(f.bytes);
-      const sound = s.find((x) => x.no === 8);
-      const a = sound && fieldsOf(sound.bytes);
-      return {
-        fileName: text(s, 1),
-        mimetype: text(s, 6),
-        fields: numbers(s),
-        ...(a && {
-          audio: { fileName: text(a, 1), mimetype: text(a, 3), waveform: a.find((x) => x.no === 4)?.bytes.length || 0, fields: numbers(a) },
-        }),
-      };
-    }),
-  };
+  return got ? { raw: got.bytes, wrap: got.wrap } : null;
 }
 
-/** بيانات الباكدج زي ما وصلت بالظبط (base64)، بتتحفظ للتصليح بس */
-export const rawPack = (stickerPackMessage) => received.get(idOf(stickerPackMessage))?.bytes.toString('base64');
+const text = (list, no) => list.find((f) => f.no === no)?.bytes?.toString();
 
-/** الطريقة اللي الصوت متحط بيها في باكدج وصلنا، علشان نعمل زيها. null لو من غير صوت أو صوته مش ogg */
-export function formatOf(info, origin) {
-  const s = info?.stickers.find((x) => x.audio?.fileName);
-  if (!s || !/ogg|opus/i.test(s.audio.mimetype || '')) return null;
-  const [, base, ext] = s.audio.fileName.match(/^(.*)\.([^.]+)$/) || [];
-  if (!ext) return null;
-  const naming = s.fileName?.replace(/\.[^.]+$/, '') === base ? 'same' : 'sha';
-  return { wrap: info.wrap, naming, ext, mime: s.audio.mimetype, origin: origin ?? null };
+/** ستيكرات الباكدج بملفاتها: [{ webp, ogg?, waveform?, emojis, animated, soundFile?, mimetype? }] */
+export function openPack(raw, zip) {
+  const files = unzip(zip);
+  return fieldsOf(raw).filter((f) => f.no === 4).map((f) => {
+    const s = fieldsOf(f.bytes);
+    const a = fieldsOf(s.find((x) => x.no === 8)?.bytes);
+    const webp = files.get(text(s, 1))?.data;
+    if (!webp) throw new Error('a sticker is missing from the zip');
+    return {
+      webp,
+      animated: webpInfo(webp).animated,
+      emojis: s.filter((x) => x.no === 3).map((x) => x.bytes.toString()),
+      ...(a.length && {
+        soundFile: text(a, 1),
+        mimetype: text(a, 3),
+        ogg: files.get(text(a, 1))?.data,
+        waveform: a.find((x) => x.no === 4)?.bytes,
+      }),
+    };
+  });
+}
+
+/** الباكدج ده صوته متحط بنفس الطريقة اللي بنعمل بيها باكدجاتنا؟ */
+export const sameAsOurs = ({ wrap }, stickers) =>
+  wrap === WRAP && stickers.every((s) => !s.soundFile || (s.ogg && s.mimetype === AUDIO_MIME && s.soundFile === soundName(s.ogg)));
+
+const kb = (buf) => Math.round(buf.length / 1024);
+/** «100f/10000ms/380K+10.0s/53K»: فريمات الستيكر ومدته وحجمه، وصوته */
+export function sizesOf({ webp, ogg }) {
+  const { frames, ms } = webpInfo(webp);
+  return `${frames}f/${ms}ms/${kb(webp)}K${ogg ? `+${oggInfo(ogg)?.seconds.toFixed(1)}s/${kb(ogg)}K` : ''}`;
+}
+/** وصف مختصر لتركيب الباكدج من غير روابط ولا مفاتيح، علشان نقارن بيه باكدجين */
+export function describePack({ raw, wrap }, zip) {
+  const top = fieldsOf(raw);
+  const files = unzip(zip);
+  const numbers = (list) => Object.fromEntries(list.filter((f) => f.value !== undefined).map((f) => [f.no, f.value]));
+  const texts = (list) => [...new Set(list.filter((f) => f.bytes).map((f) => f.no))].join();
+  const shape = (name = '') => name.replace(/[0-9a-f]{64}/, '<hex64>').replace(/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/g, '<uuid>');
+  const seen = new Map(); // الستيكرات اللي زي بعض بتتكتب مرة واحدة وجنبها عددهم
+  for (const [i, s] of openPack(raw, zip).entries()) {
+    const p = fieldsOf(top.filter((f) => f.no === 4)[i].bytes);
+    const w = webpInfo(s.webp);
+    const o = s.ogg && oggInfo(s.ogg);
+    const line = JSON.stringify({
+      f: texts(p),
+      n: numbers(p),
+      name: shape(text(p, 1)),
+      webp: `${w.width}x${w.height} ${w.animated ? 'anim' : 'still'}`,
+      ...(s.soundFile && {
+        audio: `${shape(s.soundFile)} ${s.mimetype} wave${s.waveform?.length || 0} ${o ? `ch${o.channels}` : 'no file'}${s.ogg && s.soundFile === soundName(s.ogg) ? ' sha' : ''}`,
+      }),
+    });
+    seen.set(line, [...(seen.get(line) || []), sizesOf(s)]);
+  }
+  return {
+    wrap,
+    f: texts(top),
+    n: numbers(top),
+    id: shape(text(top, 1)),
+    tray: shape(text(top, 14)),
+    zip: `${[...files.keys()].map((x) => x.split('.').pop()).join().replace(/(\w+)(,\1)+/g, (m, x) => `${x}*${m.split(',').length}`)} ${kb(zip)}K`,
+    how: [...new Set([...files.values()].map((x) => `${x.method}/${x.flags}`))].join(),
+    trayK: kb(files.get(text(top, 14))?.data || ''),
+    stickers: [...seen].map(([line, sizes]) => ({ ...JSON.parse(line), count: sizes.length, sizes: sizes.slice(0, 5) })),
+  };
 }
