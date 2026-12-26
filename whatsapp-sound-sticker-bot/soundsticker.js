@@ -10,7 +10,7 @@
 // WhatsApp may change this at any time.
 
 import { spawn } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { readFile, rm, stat, writeFile } from 'node:fs/promises';
 import {
   proto,
@@ -68,12 +68,12 @@ const t = (n) => n.toFixed(3);
 // أطول مدة للصورة المتحركة في الستيكر (الصوت ممكن يكون أطول)
 const ANIM_SECONDS = 10;
 
-async function makeOgg(input, start, dur, out) {
+async function makeOgg(input, start, dur, out, mono = ['-ac', '1']) {
   for (const [kbps, app] of [[48, 'audio'], [32, 'audio'], [24, 'audio'], [16, 'voip']]) {
     await run(FFMPEG, [
       '-hide_banner', '-loglevel', 'error', '-y',
       '-ss', t(start), '-t', t(dur), '-i', input,
-      '-vn', '-map', '0:a:0', '-ac', '1', '-ar', '48000',
+      '-vn', '-map', '0:a:0', ...mono, '-ar', '48000',
       '-c:a', 'libopus', '-b:a', `${kbps}k`, '-vbr', 'on', '-application', app,
       '-map_metadata', '-1', '-f', 'ogg', out,
     ]);
@@ -120,12 +120,35 @@ export async function makeStillWebp(input, out) {
   throw new Error('sticker too large');
 }
 
-// 64 bars, 0..100, from mono 16-bit PCM at 8 kHz (same as WhatsApp voice notes)
+// The loudest a sound may be and still count as silent: about -50 dB, where there is nothing to hear
+const SILENCE = 100;
+const SILENT = () => Object.assign(new Error('SILENT'), { code: 'SILENT' });
+function peakOf(pcm) {
+  let peak = 0;
+  for (let i = 0; i + 1 < pcm.length; i += 2) peak = Math.max(peak, Math.abs(pcm.readInt16LE(i)));
+  return peak;
+}
+
+/**
+ * Nothing to hear in this file? A video can have a sound track that is just silence.
+ * part: { start, duration } = look at this part of it only.
+ */
+export async function isSilent(input, part) {
+  const at = part && clip(await probe(input), part.start, part.duration);
+  const pcm = await run(FFMPEG, [
+    '-hide_banner', '-loglevel', 'error', ...(at ? ['-ss', t(at.s), '-t', t(at.dur)] : []), '-i', input,
+    '-vn', '-map', '0:a:0', '-f', 's16le', '-',
+  ], { binary: true });
+  return peakOf(pcm) < SILENCE;
+}
+
+// 64 bars, 0..100 (same as WhatsApp voice notes), of a sound that can be heard. Throws SILENT if it can't.
 async function waveform(oggPath) {
   const pcm = await run(FFMPEG, [
     '-hide_banner', '-loglevel', 'error', '-i', oggPath,
-    '-vn', '-f', 's16le', '-ac', '1', '-ar', '8000', '-',
+    '-vn', '-f', 's16le', '-ac', '1', '-ar', '48000', '-',
   ], { binary: true });
+  if (peakOf(pcm) < SILENCE) throw SILENT();
   const bars = 64;
   const samples = Math.floor(pcm.length / 2);
   const levels = new Array(bars).fill(0);
@@ -236,6 +259,51 @@ export function oggInfo(ogg) {
   return { seconds: Math.max(0, samples / 48000), channels: ogg[head + 9] };
 }
 
+/** The pages of an Ogg file, as copies that can be changed (then sealPage) */
+function oggPages(ogg) {
+  const pages = [];
+  for (let at = 0; ogg.toString('latin1', at, at + 4) === 'OggS';) {
+    const body = at + 27 + ogg[at + 26];
+    const end = body + ogg.subarray(at + 27, body).reduce((sum, x) => sum + x, 0);
+    pages.push(Buffer.from(ogg.subarray(at, end)));
+    at = end;
+  }
+  return pages;
+}
+const CRC = Array.from({ length: 256 }, (_, i) => {
+  let c = i << 24;
+  for (let k = 0; k < 8; k++) c = c & 0x80000000 ? (c << 1) ^ 0x04c11db7 : c << 1;
+  return c;
+});
+// The checksum covers the whole page, with its own 4 bytes as zeros
+function sealPage(page) {
+  page.writeUInt32LE(0, 22);
+  page.writeInt32LE(page.reduce((c, x) => (c << 8) ^ CRC[(c >>> 24) ^ x], 0), 22);
+  return page;
+}
+
+/** The first seconds of an Ogg/Opus sound. It is cut between two pages (a page is about a second), so nothing is re-encoded. */
+export function cutOgg(ogg, seconds) {
+  if (!(oggInfo(ogg)?.seconds > seconds)) return ogg;
+  const end = seconds * 48000 + ogg.readUInt16LE(ogg.indexOf('OpusHead') + 10);
+  const pages = oggPages(ogg);
+  const time = (page) => Number(page.readBigInt64LE(6)); // where the sound is when the page ends
+  const last = pages.findLastIndex((page) => time(page) > 0 && time(page) <= end);
+  if (last < 0) return ogg;
+  pages[last][5] |= 4; // "the sound ends here"
+  sealPage(pages[last]);
+  return Buffer.concat(pages.slice(0, last + 1));
+}
+
+/** The same sound in a different file: only the serial number of the stream changes */
+export function copyOgg(ogg) {
+  const serial = randomBytes(4);
+  return Buffer.concat(oggPages(ogg).map((page) => {
+    serial.forEach((x, i) => { page[14 + i] ^= x; });
+    return sealPage(page);
+  }));
+}
+
 // The chunks that hold the picture itself (transparency + image)
 const isImage = (c) => c.id === 'ALPH' || c.id === 'VP8 ' || c.id === 'VP8L';
 
@@ -258,6 +326,39 @@ export function stillToAnimated(webp) {
   const frame = { id: 'ANMF', data: Buffer.concat([head, image]) };
   const loop = { id: 'ANIM', data: Buffer.alloc(6) }; // transparent background, loops forever
   return toWebp([{ id: 'VP8X', data: vp8x }, loop, frame, frame]);
+}
+
+/** A sticker smaller than size x size, in the middle of a transparent square of that size. The picture is not re-encoded. */
+export function centred(webp, size) {
+  const { width, height } = webpInfo(webp);
+  if ((width === size && height === size) || width > size || height > size) return webp;
+  return toWebp(webpChunks(stillToAnimated(webp)).map(({ id, data }) => {
+    const d = Buffer.from(data);
+    if (id === 'VP8X') {
+      d[0] |= 0x10; // has transparent parts now
+      d.writeUIntLE(size - 1, 4, 3);
+      d.writeUIntLE(size - 1, 7, 3);
+    } else if (id === 'ANMF') {
+      // where the frame starts is saved as half the real distance
+      d.writeUIntLE(d.readUIntLE(0, 3) + ((size - width) >> 2), 0, 3);
+      d.writeUIntLE(d.readUIntLE(3, 3) + ((size - height) >> 2), 3, 3);
+    }
+    return { id, data: d };
+  }));
+}
+
+/** The start of an animated sticker that is too long or too big for a pack, or null if less than two frames fit */
+export function firstFrames(webp, maxMs, maxBytes) {
+  let ms = 0;
+  let bytes = 0;
+  let frames = 0;
+  const kept = webpChunks(webp).filter(({ id, data }) => {
+    bytes += 8 + data.length + (data.length & 1);
+    if (id !== 'ANMF') return true;
+    ms += data.readUIntLE(12, 3);
+    return ms <= maxMs && bytes <= maxBytes && ++frames;
+  });
+  return frames > 1 ? toWebp(kept) : null;
 }
 
 /**
@@ -320,8 +421,9 @@ export function addExif(webp, meta) {
  * Put the label WhatsApp shows under the sticker ("name • publisher") into the WebP,
  * along with the sound hash that links it to its audio. Done at send time, so a new
  * name applies to old stickers too.
+ * source: the hash of the whole sound, when `ogg` is only a part of it.
  */
-export function labelSticker(webp, ogg, { name, publisher }) {
+export function labelSticker(webp, ogg, { name, publisher, source }) {
   const id = createHash('sha256').update(`${name}|${publisher}`).digest('hex');
   const meta = {
     'sticker-pack-id': `${id.slice(0, 8)}-${id.slice(8, 12)}-${id.slice(12, 16)}-${id.slice(16, 20)}-${id.slice(20, 32)}`,
@@ -330,15 +432,20 @@ export function labelSticker(webp, ogg, { name, publisher }) {
     emojis: [ogg ? '🔊' : '🙂'],
   };
   if (ogg) meta['sound-sha256'] = createHash('sha256').update(ogg).digest('base64');
+  if (source) meta['source-sound-sha256'] = source;
   return addExif(webp, meta);
 }
 
+/** What is written in a sticker, or null */
 export function readExif(webp) {
   const c = webpChunks(webp).find((x) => x.id === 'EXIF');
-  if (!c) return null;
-  const len = c.data.readUInt32LE(14);
-  const off = c.data.readUInt32LE(18);
-  return JSON.parse(c.data.subarray(off, off + len).toString('utf8'));
+  try {
+    const len = c.data.readUInt32LE(14);
+    const off = c.data.readUInt32LE(18);
+    return JSON.parse(c.data.subarray(off, off + len).toString('utf8'));
+  } catch {
+    return null;
+  }
 }
 
 // ---------------------------------------------------------------- build
@@ -358,8 +465,20 @@ export async function videoSound(input, oggPath, { start = 0, duration = 60 } = 
   const info = await probe(input);
   if (!info.hasAudio) throw Object.assign(new Error('NO_AUDIO'), { code: 'NO_AUDIO' });
   const { s, dur } = clip(info, start, duration);
+  return { seconds: Math.max(1, Math.round(dur)), waveform: (await makeSound(input, s, dur, oggPath)).toString('base64') };
+}
+
+// The sound of a video as an .ogg, and its waveform. Throws SILENT if there is nothing to hear.
+async function makeSound(input, s, dur, oggPath) {
   await makeOgg(input, s, dur, oggPath);
-  return { seconds: Math.max(1, Math.round(dur)), waveform: (await waveform(oggPath)).toString('base64') };
+  try {
+    return await waveform(oggPath);
+  } catch (e) {
+    if (e.code !== 'SILENT') throw e;
+    // left and right can be exact opposites, and mixing them gives silence: take one of them
+    await makeOgg(input, s, dur, oggPath, ['-af', 'pan=mono|c0=c0']);
+    return waveform(oggPath);
+  }
 }
 
 /**
@@ -375,7 +494,7 @@ export async function buildSoundSticker(input, { start = 0, duration, outBase, p
 
   const oggPath = `${outBase}.ogg`;
   const webpPath = `${outBase}.webp`;
-  await makeOgg(input, s, dur, oggPath);
+  const wave = await makeSound(input, s, dur, oggPath);
   // الصوت بياخد المدة كلها (لحد دقيقة)، لكن الصورة المتحركة بتاخد أول ANIM_SECONDS بس
   // وبتلف مع الصوت، علشان الستيكر يفضل في حجم واتساب يقبله
   try {
@@ -396,12 +515,13 @@ export async function buildSoundSticker(input, { start = 0, duration, outBase, p
   });
   await writeFile(webpPath, webp);
 
-  return { seconds: Math.max(1, Math.round(dur)), waveform: (await waveform(oggPath)).toString('base64') };
+  return { seconds: Math.max(1, Math.round(dur)), waveform: wave.toString('base64') };
 }
 
 /**
  * The sound of a sticker someone sent: keep it if it's already Ogg/Opus that WhatsApp
  * takes, otherwise convert it. Writes `oggPath` and returns { seconds, waveform }.
+ * Throws SILENT if there is nothing to hear.
  */
 export async function importSound(input, oggPath, { mimetype = '', seconds, waveform: wave, maxSeconds = 60 } = {}) {
   const short = !seconds || Number(seconds) <= maxSeconds;
@@ -419,8 +539,8 @@ export async function importSound(input, oggPath, { mimetype = '', seconds, wave
     }
   }
   const secs = short && Number(seconds) ? Number(seconds) : Math.max(1, Math.round((await probe(oggPath)).duration));
-  const bars = short && wave?.length ? Buffer.from(wave) : await waveform(oggPath);
-  return { seconds: secs, waveform: bars.toString('base64') };
+  const bars = await waveform(oggPath); // also makes sure there is something to hear
+  return { seconds: secs, waveform: (short && wave?.length ? Buffer.from(wave) : bars).toString('base64') };
 }
 
 // ---------------------------------------------------------------- protobuf patch

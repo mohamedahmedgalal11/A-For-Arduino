@@ -21,11 +21,14 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { crc32, inflateRawSync } from 'node:zlib';
-import { AUDIO_MIME, field, fieldsOf, oggInfo, webpInfo } from './soundsticker.js';
+import {
+  AUDIO_MIME, addExif, centred, copyOgg, cutOgg, field, fieldsOf, firstFrames, lighter, oggInfo, readExif, stillToAnimated,
+  webpInfo,
+} from './soundsticker.js';
 
 // حدود واتساب للباكدج، من صفحة المساعدة بتاعته (الآيفون ما بيفتحش باكدج بره الحدود دي):
 // من 3 لـ 30 ستيكر، كلهم متحركين أو كلهم ثابتين، ومقاسهم 512×512، والحركة أقصاها 10 ثواني
-export const PACK_MIN = 3;
+export const PACK_MIN = 3; // لو هم ستيكرين بس، واحد منهم بيتكرر
 export const PACK_MAX = 30;
 export const PACK_MAX_BYTES = 9 * 1024 * 1024; // أكبر من كده بيتقسم باكدجين
 const SIZE = 512;
@@ -33,7 +36,10 @@ const MAX_MS = 10_000;
 const ANIM_MAX_BYTES = 500 * 1024;
 const STILL_MAX_BYTES = 100 * 1024;
 const SOUND_MAX_BYTES = 1000 * 1000;
-const SOUND_MAX_SECONDS = 30; // أطول صوت في ستيكر الباكدج. الستيكر لوحده بيشتغل أطول من كده عادي
+// واتساب بياخد في الباكدج صوت لحد 30 ثانية، والأطول من كده الستيكر بيفتح من غير صوته.
+// (الستيكر لوحده بيشتغل صوته كله عادي)
+const SOUND_MAX_SECONDS = 29.5;
+const LABEL_ROOM = 1024; // مكان الاسم والرقم اللي بيتكتبوا جوه ملف الستيكر
 const WRAP = 142;
 
 // أسماء الملفات جوه الباكدج زي ما واتساب بيسمّيها بالظبط
@@ -245,7 +251,25 @@ function remember(pack, bytes, wrap) {
 installPatch();
 
 // ------------------------------------------------------------------ عمل الباكدج
-/** ليه الستيكر ده ما ينفعش يدخل باكدج؟ null = ينفع. ('long' = العيب الوحيد إن صوته طويل) */
+/**
+ * نسخة من الستيكر على قد حدود الباكدج: أول 30 ثانية من الصوت الطويل، والستيكر الصغير بيتحط في نص المربع،
+ * والمتحرك اللي أطول أو أتقل من اللازم بياخد أوله. الصورة والصوت نفسهم زي ما هم من غير ما يتضغطوا تاني،
+ * والستيكرات اللي البوت بيعملها من فيديو أقل من 30 ثانية بترجع زي ما هي بالظبط.
+ */
+export function fitPack({ webp, ogg, waveform }) {
+  const most = ANIM_MAX_BYTES - LABEL_ROOM;
+  let picture = centred(webp, SIZE);
+  if (!webpInfo(picture).animated && picture.length > STILL_MAX_BYTES - LABEL_ROOM) picture = stillToAnimated(picture);
+  if (webpInfo(picture).animated) {
+    if (picture.length > most) picture = lighter(picture) || picture;
+    if (picture.length > most || webpInfo(picture).ms > MAX_MS) picture = firstFrames(picture, MAX_MS, most) || picture;
+  }
+  const sound = ogg && cutOgg(ogg, SOUND_MAX_SECONDS);
+  const part = sound === ogg ? 1 : oggInfo(sound).seconds / oggInfo(ogg).seconds;
+  return { webp: picture, ogg: sound, waveform: waveform?.map((_, i) => waveform[Math.floor(i * part)]) };
+}
+
+/** ليه الستيكر ده ما ينفعش يدخل باكدج: null = ينفع */
 export function packProblem({ webp, ogg }) {
   const w = webpInfo(webp);
   if (w.width !== SIZE || w.height !== SIZE) return 'size';
@@ -256,32 +280,42 @@ export function packProblem({ webp, ogg }) {
 
 /**
  * يعمل باكدج ويرفعه (من غير ما يبعته).
- * stickers: [{ webp, animated, emojis, ogg?, waveform? }] من PACK_MIN لـ PACK_MAX، وكلهم متحركين أو كلهم
- * ثابتين، وكل واحد ليه إيموجي على الأقل، وإلا الموبايل ممكن ما يعرضش الباكدج.
+ * stickers: [{ webp, animated, emojis, ogg?, waveform? }] كلهم متحركين أو كلهم ثابتين، وكل واحد ليه إيموجي
+ * على الأقل، وإلا الموبايل ممكن ما يعرضش الباكدج. لو أقل من PACK_MIN بنكرر منهم لحد ما يكملوا.
  */
 export async function makeStickerPack(sock, { name, stickers, logger }) {
-  if (stickers.length < PACK_MIN || stickers.length > PACK_MAX) {
-    throw new Error(`a pack takes ${PACK_MIN} to ${PACK_MAX} stickers, not ${stickers.length}`);
+  if (!stickers.length || stickers.length > PACK_MAX) {
+    throw new Error(`a pack takes up to ${PACK_MAX} stickers, not ${stickers.length}`);
   }
+  const all = Array.from({ length: Math.max(PACK_MIN, stickers.length) }, (_, i) => stickers[i % stickers.length]);
   const packId = randomUUID();
   const { tray, trayExt, thumb } = await coverImages(stickers[0].webp);
   const trayIconFileName = `${packId}.${trayExt}`;
   const images = [];
   const sounds = [];
   const audio = new Map();
-  const list = stickers.map((s) => {
+  const list = all.map((s) => {
     const fileName = stickerName();
-    images.push({ name: fileName, data: s.webp });
+    // كل ستيكر بياخد علامة جديدة جوه ملفه، علشان الموبايل ما يفتكرهوش ستيكر قديم عنده من غير صوت
+    const about = { ...readExif(s.webp), 'sticker-copy-id': randomUUID() };
     if (s.ogg?.length) {
-      const sound = soundName(s.ogg);
-      sounds.push({ name: sound, data: s.ogg });
+      let { ogg } = s;
+      if (sounds.some((x) => x.name === soundName(ogg))) {
+        // ستيكرين بنفس الصوت: كل واحد لازم يبقى ليه ملف صوت لوحده
+        ogg = copyOgg(ogg);
+        about['source-sound-sha256'] ??= about['sound-sha256'];
+        about['sound-sha256'] = sha256(ogg).toString('base64');
+      }
+      const sound = soundName(ogg);
+      sounds.push({ name: sound, data: ogg });
       audio.set(fileName, Buffer.concat([
         field(1, Buffer.from(sound)),
-        field(2, sha256(s.ogg)),
+        field(2, sha256(ogg)),
         field(3, Buffer.from(AUDIO_MIME)),
         ...(s.waveform?.length ? [field(4, s.waveform)] : []),
       ]));
     }
+    images.push({ name: fileName, data: addExif(s.webp, about) });
     return { fileName, isAnimated: Boolean(s.animated), emojis: s.emojis, isLottie: false, mimetype: 'image/webp' };
   });
   const zip = makeZip([...images, ...sounds, { name: trayIconFileName, data: tray }]);
