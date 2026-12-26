@@ -36,7 +36,7 @@ import {
 } from './stickerpack.js';
 
 // ======================= الإعدادات =======================
-const VERSION = '29'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
+const VERSION = '30'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
 const BOT_NAME = process.env.BOT_NAME || 'ستيكر صوت';
 // الاسم الثابت اللي بيظهر تحت الستيكر في واتساب: «الاسم • اسم الباكج»
 // بيتكتب في texts.js، ومحدش يقدر يغيّره غير الأدمن بأمر /stickername
@@ -710,9 +710,11 @@ async function sendStickers(who, list, { info = false, name = '', one = false, g
   // الباكدج الكبير اللي لسه ما اترفعش بياخد وقت، فنقوله
   const fresh = plans.flatMap((g) => g.packs).filter((p) => !p.ready);
   if (fresh.reduce((sum, p) => sum + p.bytes, 0) / uploadSpeed() > 6) {
-    const n = fresh.reduce((sum, p) => sum + p.list.length, 0);
-    const packs = fresh.length === 2 ? 'باكدجين' : `${fresh.length} ${fresh.length > 10 ? 'باكدج' : 'باكدجات'}`;
-    await say(who.jid, fill(fresh.length > 1 ? T.packWaitMany : T.packWait, { n, packs }));
+    // العدد كله اللي هيوصله، مش اللي لسه بيترفع بس
+    const every = plans.flatMap((g) => g.packs);
+    const n = plans.reduce((sum, g) => sum + g.packs.reduce((x, p) => x + p.list.length, 0) + g.alone.length, 0);
+    const packs = every.length === 2 ? 'باكدجين' : `${every.length} ${every.length > 10 ? 'باكدج' : 'باكدجات'}`;
+    await say(who.jid, fill(every.length > 1 ? T.packWaitMany : T.packWait, { n, packs }));
   }
   const done = [];
   for (const plan of plans) {
