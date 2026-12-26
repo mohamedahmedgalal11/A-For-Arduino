@@ -95,10 +95,17 @@ export class DB {
   file(id, ext) { return join(this.files, `${id}.${ext}`); }
   deleteSticker(id) {
     const before = this.data.stickers.length;
+    const gone = this.get(id);
     this.data.stickers = this.data.stickers.filter((s) => s.id !== id);
     if (this.data.stickers.length === before) return false;
-    rmSync(this.file(id, 'webp'), { force: true });
-    rmSync(this.file(id, 'ogg'), { force: true });
+    // الملفات بتتنقل لفولدر deleted بدل ما تتمسح خالص، علشان لو اتمسح بالغلط يرجع
+    const bin = join(this.dir, 'deleted');
+    mkdirSync(bin, { recursive: true });
+    const name = `${id}-${Date.now()}`;
+    writeFileSync(join(bin, `${name}.json`), JSON.stringify(gone));
+    for (const ext of ['webp', 'ogg']) {
+      if (existsSync(this.file(id, ext))) renameSync(this.file(id, ext), join(bin, `${name}.${ext}`));
+    }
     this.save();
     return true;
   }

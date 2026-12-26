@@ -423,8 +423,8 @@ export function addExif(webp, meta) {
  * name applies to old stickers too.
  * source: the hash of the whole sound, when `ogg` is only a part of it.
  */
-export function labelSticker(webp, ogg, { name, publisher, source }) {
-  const id = createHash('sha256').update(`${name}|${publisher}`).digest('hex');
+export function labelSticker(webp, ogg, { name, publisher, source, key }) {
+  const id = createHash('sha256').update(`${name}|${publisher}|${key ?? ''}`).digest('hex');
   const meta = {
     'sticker-pack-id': `${id.slice(0, 8)}-${id.slice(8, 12)}-${id.slice(12, 16)}-${id.slice(16, 20)}-${id.slice(20, 32)}`,
     'sticker-pack-name': name,
@@ -433,6 +433,7 @@ export function labelSticker(webp, ogg, { name, publisher, source }) {
   };
   if (ogg) meta['sound-sha256'] = createHash('sha256').update(ogg).digest('base64');
   if (source) meta['source-sound-sha256'] = source;
+  if (key != null) meta['meedo-sticker'] = String(key); // رقم الستيكر جوه المعرض، مش بيظهر لحد
   return addExif(webp, meta);
 }
 
@@ -516,6 +517,19 @@ export async function buildSoundSticker(input, { start = 0, duration, outBase, p
   await writeFile(webpPath, webp);
 
   return { seconds: Math.max(1, Math.round(dur)), waveform: wave.toString('base64') };
+}
+
+/** The moving picture of a video that has no sound: its sound comes later, from a voice */
+export async function videoPicture(input, webpPath, { start = 0, duration = ANIM_SECONDS } = {}) {
+  const info = await probe(input);
+  if (!info.hasVideo) throw Object.assign(new Error('NO_VIDEO'), { code: 'NO_VIDEO' });
+  const { s, dur } = clip(info, start, duration);
+  try {
+    await makeWebp(input, s, Math.min(dur, ANIM_SECONDS), webpPath);
+  } catch (e) {
+    if (Math.min(dur, ANIM_SECONDS) <= 4) throw e;
+    await makeWebp(input, s, 4, webpPath);
+  }
 }
 
 /**

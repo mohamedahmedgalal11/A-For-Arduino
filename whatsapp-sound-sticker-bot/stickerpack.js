@@ -22,7 +22,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { crc32, inflateRawSync } from 'node:zlib';
 import {
-  AUDIO_MIME, addExif, centred, copyOgg, cutOgg, field, fieldsOf, firstFrames, lighter, oggInfo, readExif, stillToAnimated,
+  AUDIO_MIME, addExif, centred, copyOgg, field, fieldsOf, firstFrames, lighter, oggInfo, readExif, stillToAnimated,
   webpInfo,
 } from './soundsticker.js';
 
@@ -252,7 +252,7 @@ installPatch();
 
 // ------------------------------------------------------------------ عمل الباكدج
 /**
- * نسخة من الستيكر على قد حدود الباكدج: أول 30 ثانية من الصوت الطويل، والستيكر الصغير بيتحط في نص المربع،
+ * نسخة من الستيكر على قد حدود الباكدج: الستيكر الصغير بيتحط في نص المربع،
  * والمتحرك اللي أطول أو أتقل من اللازم بياخد أوله. الصورة والصوت نفسهم زي ما هم من غير ما يتضغطوا تاني،
  * والستيكرات اللي البوت بيعملها من فيديو أقل من 30 ثانية بترجع زي ما هي بالظبط.
  */
@@ -264,9 +264,8 @@ export function fitPack({ webp, ogg, waveform }) {
     if (picture.length > most) picture = lighter(picture) || picture;
     if (picture.length > most || webpInfo(picture).ms > MAX_MS) picture = firstFrames(picture, MAX_MS, most) || picture;
   }
-  const sound = ogg && cutOgg(ogg, SOUND_MAX_SECONDS);
-  const part = sound === ogg ? 1 : oggInfo(sound).seconds / oggInfo(ogg).seconds;
-  return { webp: picture, ogg: sound, waveform: waveform?.map((_, i) => waveform[Math.floor(i * part)]) };
+  // الصوت زي ما هو: الأطول من 30 ثانية بيتبعت لوحده بصوته كله (packProblem = 'long')
+  return { webp: picture, ogg, waveform };
 }
 
 /** ليه الستيكر ده ما ينفعش يدخل باكدج: null = ينفع */
