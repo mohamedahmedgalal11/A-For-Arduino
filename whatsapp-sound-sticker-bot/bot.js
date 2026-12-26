@@ -27,7 +27,7 @@ import { join } from 'node:path';
 import { DB, MISC_ID, plain } from './db.js';
 import { ALL_PACKS, B, STICKER_LABEL, T, fill } from './texts.js';
 import {
-  addExif, buildSoundSticker, checkFfmpeg, importSound, isSilent, labelSticker, lighter, makeStillWebp, pictureId, probe,
+  addExif, buildSoundSticker, checkFfmpeg, importSound, isSilent, labelSticker, lighter, makeStillWebp, oggInfo, pictureId, probe,
   readExif, sendSoundSticker, soundOf, stillToAnimated, videoSound, webpInfo,
 } from './soundsticker.js';
 import {
@@ -36,7 +36,7 @@ import {
 } from './stickerpack.js';
 
 // ======================= الإعدادات =======================
-const VERSION = '26'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
+const VERSION = '27'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
 const BOT_NAME = process.env.BOT_NAME || 'ستيكر صوت';
 // الاسم الثابت اللي بيظهر تحت الستيكر في واتساب: «الاسم • اسم الباكج»
 // بيتكتب في texts.js، ومحدش يقدر يغيّره غير الأدمن بأمر /stickername
@@ -1726,7 +1726,9 @@ async function onSticker(who, msg, sticker) {
       const same = sameSound.find((s) => picturesOf(s).includes(pictureId(webp))) || sameSound[0];
       if (same) {
         rmSync(item.webp, { force: true });
-        await say(who.jid, fill(T.alreadyThere, { n: db.num(same), pack: db.packName(same.pack) }));
+        // جاله من الباكدج بأول 30 ثانية بس: نبعتهوله بصوته كله
+        if ((oggInfo(sound)?.seconds ?? 99) < (oggInfo(readFileSync(db.file(same.id, 'ogg')))?.seconds ?? 0) - 1) await sendWithSound(who, same);
+        else await say(who.jid, fill(T.alreadyThere, { n: db.num(same), pack: db.packName(same.pack) }));
         return askPack(who);
       }
       item.ogg = `${base}.ogg`;
