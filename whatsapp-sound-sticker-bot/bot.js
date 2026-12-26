@@ -36,7 +36,7 @@ import {
 } from './stickerpack.js';
 
 // ======================= الإعدادات =======================
-const VERSION = '24'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
+const VERSION = '25'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
 const BOT_NAME = process.env.BOT_NAME || 'ستيكر صوت';
 // الاسم الثابت اللي بيظهر تحت الستيكر في واتساب: «الاسم • اسم الباكج»
 // بيتكتب في texts.js، ومحدش يقدر يغيّره غير الأدمن بأمر /stickername
@@ -203,7 +203,9 @@ async function resolvePhones(list) {
   await Promise.all([...lids].map((lid) => phoneForLid(`${lid}@lid`)));
 }
 
-const creatorLine = (s) => `👤 ${s.ownerName} · ${ownerPhone(s) ? `📞 +${ownerPhone(s)}` : B.hidden}`;
+// الستيكرات اللي الأدمن عاملها: واتساب بيخبّي رقمه عن البوت، فبنكتب إنه هو
+const byAdmin = (s) => ADMINS.includes(lidOf(s)) || ADMINS.some((a) => samePhone(a, ownerPhone(s) || ''));
+const creatorLine = (s) => `👤 ${s.ownerName} · ${ownerPhone(s) ? `📞 +${ownerPhone(s)}` : byAdmin(s) ? B.you : B.hidden}${ownerPhone(s) && byAdmin(s) ? ` · ${B.you}` : ''}`;
 const dateOf = (s) => new Date(s.created).toLocaleDateString('en-GB', { day: 'numeric', month: 'numeric' });
 
 // "0:05-0:10" -> { start: 5, duration: 5 }   (الكلام التاني مع الفيديو بيتجاهل: اسم الستيكر ثابت)
