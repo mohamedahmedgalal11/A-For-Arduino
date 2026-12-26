@@ -36,7 +36,7 @@ import {
 } from './stickerpack.js';
 
 // ======================= الإعدادات =======================
-const VERSION = '27'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
+const VERSION = '28'; // بيظهر أول ما البوت يشتغل، علشان تتأكد إنك مشغّل آخر نسخة
 const BOT_NAME = process.env.BOT_NAME || 'ستيكر صوت';
 // الاسم الثابت اللي بيظهر تحت الستيكر في واتساب: «الاسم • اسم الباكج»
 // بيتكتب في texts.js، ومحدش يقدر يغيّره غير الأدمن بأمر /stickername
@@ -606,6 +606,7 @@ async function showPack(who, src, offset = 0) {
   }
   if (offset >= all.length) offset = 0;
   await clearMenu(who.jid);
+  if (src === 'all' && offset === 0 && packsOn() && all.length > 1) return sendSections(who, all);
 
   const left = all.length - offset;
   const about = { pack: titleOf(src), count: all.length, people: byCreator(all).length };
@@ -658,7 +659,29 @@ async function sendPortion(who, src, offset, n, one = false) {
   if (withSound && who.admin && db.setting('packTest')?.basic !== 'ok') options.push({ id: 'adm:packtest', title: B.packTrouble });
   if (who.admin) options.push({ id: `adm:delq:${src === 'panel' ? 'all' : src}`, title: B.delPick });
   const rest = left > 0 ? fill(who.admin ? T.moreLeft : T.howManyMore, { n: left }) : T.allShown;
-  if (!packs.length) return menu(who, rest, [...options, ...navOf(src)]);
+  return underPacks(who, packs, rest, [...options, ...navOf(src)]);
+}
+
+// «كل الأقسام»: كل قسم في باكدج لوحده باسمه، من غير ما يسأله عايز كام
+async function sendSections(who, all) {
+  const order = [...db.packs().map((p) => p.id), ...all.map((s) => s.pack)];
+  const sections = [...new Set(order)].map((id) => all.filter((s) => s.pack === id && hasSound(s))).filter((g) => g.length);
+  const groups = sections.map((list) => ({ title: `${stickerName()} • ${db.packName(list[0].pack)}`, list }));
+  const silent = all.filter((s) => !hasSound(s)); // الأدمن بس: القديمة اللي من غير صوت في باكدج لوحدها
+  if (silent.length) groups.push({ title: `${T.silentPack} • ${stickerName()}`, list: silent });
+  await say(who.jid, fill(T.sectionsHeader, { count: all.length, n: groups.length }));
+  const packs = await sendStickers(who, all, { info: who.admin, groups });
+  const options = [];
+  if (packs.length) options.push({ id: `po:all:0:${who.admin ? GALLERY_PAGE : PACKS_PAGE}`, title: B.oneByOne });
+  if (packs.some((p) => p.sound) && who.admin && db.setting('packTest')?.basic !== 'ok') options.push({ id: 'adm:packtest', title: B.packTrouble });
+  if (who.admin) options.push({ id: 'adm:delq:all', title: B.delPick });
+  return underPacks(who, packs, T.allShown, [...options, ...navOf('all')]);
+}
+
+// الرسالة اللي تحت الباكدجات، وبعدها الاختيارات
+async function underPacks(who, packs, rest, options) {
+  if (!packs.length) return menu(who, rest, options);
+  const withSound = packs.some((p) => p.sound);
   // تحت الباكدج: لو فيه ستيكر طلع من غير صوت يكتب الـ ID بتاعه، وبيوصله لوحده بصوته (sendByNum)
   const cut = packs.flatMap((p) => p.cut).map((s) => db.num(s)).sort((a, b) => a - b);
   await say(who.jid, [
@@ -666,7 +689,7 @@ async function sendPortion(who, src, offset, n, one = false) {
     withSound && fill(T.packAskId, { n: db.num(packs[0].list[0]) }),
     cut.length && fill(T.packCut, { nums: cut.join('، ') }),
   ].filter(Boolean).join('\n\n'));
-  return menu(who, `${rest}\n${T.packShut}`, [...options, ...navOf(src)]);
+  return menu(who, `${rest}\n${T.packShut}`, options);
 }
 
 const stickerInfo = (s) =>
@@ -677,13 +700,13 @@ const stickerInfo = (s) =>
 // كل الستيكرات بتتبعت في باكدجات واتساب والصوت جوه كل ستيكر، إلا لو هو ستيكر واحد بس.
 // one = واحد واحد من غير باكدج. info = للأدمن: الباكدج باسم اللي عمل الستيكرات، وتحته الأسامي والأرقام.
 // ستيكر ما ينفعش يدخل باكدج خالص بيتبعت لوحده، فمفيش ستيكر بينقص. بيرجّع الباكدجات اللي اتبعتت
-async function sendStickers(who, list, { info = false, name = '', one = false } = {}) {
+async function sendStickers(who, list, { info = false, name = '', one = false, groups } = {}) {
   if (info) await resolvePhones(list);
   if (one || list.length < 2 || !packsOn()) {
     await sendOneByOne(who, list, info);
     return [];
   }
-  const plans = planPacks(info ? adminGroups(list) : [{ title: `${stickerName()} • ${name}`, list }]);
+  const plans = planPacks(groups || (info ? adminGroups(list) : [{ title: `${stickerName()} • ${name}`, list }]));
   // الباكدج الكبير اللي لسه ما اترفعش بياخد وقت، فنقوله
   const fresh = plans.flatMap((g) => g.packs).filter((p) => !p.ready);
   if (fresh.reduce((sum, p) => sum + p.bytes, 0) / uploadSpeed() > 6) {
