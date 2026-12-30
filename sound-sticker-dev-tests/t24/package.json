@@ -1,0 +1,7 @@
+{
+  "name": "sound-sticker-dev-tests",
+  "private": true,
+  "type": "module",
+  "description": "Test harness for whatsapp-sound-sticker-bot (fixture.mjs needs sharp)",
+  "dependencies": { "sharp": "^0.34.0" }
+}

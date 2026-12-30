@@ -1,0 +1,44 @@
+import { U, W, X, check, exif, expect, finish, gallery, net, options, reset, silentSticker, stats, step, tap, vote } from './h.mjs';
+import { readFileSync, readdirSync } from 'node:fs';
+// 😮(3): 7 = 5 moving + 2 photos · 🐱(4): 1 · 😂(2): 3 · ⚽(5): 3 photos · 🔥(6): 3 with sound + 1 old silent · 🎌(7): 1 old silent · 🎮(8): 4 old silent · 🎭(9): 2 with sound · 🎵(10): 3 normal + 1 of 35 seconds · 💘(11): 1 moving + 1 photo · 🌙(12): 2 photos
+const st = gallery().stickers; const HEARD = st.map((s, i) => (s.sound === false ? 0 : i + 1)).filter(Boolean); const pack = (r) => r.filter((t) => t.includes('PACK['));
+await step('gallery', W, tap('gal')); check(options()[0].includes(`${HEARD.length} ستيكر`), 'the count people see is only stickers with sound');
+let r = await step('open 😮 (7)', W, tap('pk:3:0'));
+check(!r.some((t) => /PACK|STICKER/.test(t)) && options()[0] === '5 ستيكر' && options()[1].includes('الكل'), 'asks how many first');
+reset(); r = await step('all 7', W, vote('⭐ الكل', W), 900);
+check(stats.packs === 1 && !stats.alone.length && pack(r)[0].includes('7 animated, 7 with sound'), 'moving ones and photos in one pack, nothing alone'); expect('😮', [1, 2, 3, 4, 5, 6, 7], stats.inPacks);
+{ const t = r.find((x) => x.includes('فيه ستيكر طلع من غير صوت')); check(t && r.indexOf(t) > r.findIndex((x) => x.includes('PACK[')) && t.includes('ابعتهولي هنا') && !t.includes('ID') && !t.startsWith('📊') && !t.includes('30 ثانية') && r.at(-1).startsWith('📊'), 'under the pack: write the ID of a sticker that came without sound, then the choices'); }
+check(options().some((o) => o.includes('واحد واحد')) && !options().some((o) => o.includes('🧪')), 'one by one is offered, the admin test is not');
+reset(); await step('one by one', W, vote('🔊 ابعتهم', W), 1500); expect('the same 7, one by one', [1, 2, 3, 4, 5, 6, 7], stats.alone);
+reset(); r = await step('open 🐱 (1)', W, tap('pk:4:0'), 900); check(stats.alone.length === 1 && !pack(r).length && !options().some((o) => o.includes('واحد واحد')) && !r.some((t) => t.includes('من غير صوت')), 'exactly 1 sticker is sent alone');
+reset(); r = await step('open 🎭 (2)', W, tap('pk:9:0'), 900); check(stats.inPacks.length === 2 && !stats.alone.length && stats.twice === 1, '2 stickers = a pack (one of them twice, for WhatsApp\'s minimum of 3)');
+reset(); await step('open 😂 (3)', W, tap('pk:2:0'), 900); check(stats.inPacks.length === 3 && !stats.alone.length && !stats.twice, '3 stickers = a pack at once');
+reset(); r = await step('open ⚽ (3 photos)', W, tap('pk:5:0'), 900); check(stats.inPacks.length === 3 && pack(r)[0].includes('3 still, 3 with sound'), 'photos only = a still pack with sound');
+reset(); r = await step('open 💘 (1 moving + 1 photo)', W, tap('pk:11:0'), 900); check(stats.inPacks.length === 2 && !stats.alone.length && pack(r)[0].includes('3 animated, 3 with sound'), 'a photo and a moving one together');
+reset(); r = await step('open 🌙 (2 photos)', W, tap('pk:12:0'), 900); check(stats.inPacks.length === 2 && !stats.alone.length && pack(r)[0].includes('3 still, 3 with sound'), '2 photos');
+reset(); await step('open 🔥 (3 sound + 1 silent)', W, tap('pk:6:0'), 1200); check(stats.inPacks.length === 3 && !stats.alone.length, 'the old silent sticker is not sent to people');
+reset(); r = await step('open 🎌 (only a silent one)', W, tap('pk:7:0'), 900); check(!stats.alone.length && !stats.inPacks.length && r[0].includes('لسه فاضي'), 'empty for people');
+reset(); r = await step('open 🎵 (one of them 35 seconds long)', W, tap('pk:10:0'), 900); const long = HEARD.find((n) => st[n - 1].seconds === 35);
+check(stats.inPacks.length === 3 && stats.alone.join() === String(long) && !stats.cut.length && r.some((t) => t.startsWith('👇 ودول لوحدهم بصوتهم كله')), 'v31: the long sound comes alone after the pack with its whole sound, and the text says why');
+const names = () => gallery().packs.map((p) => p.name);
+reset(); r = await step('all sections', W, tap('pk:all:0'), 2500); const titles = pack(r).map((t) => t.match(/"([^"]+)"/)[1]);
+check(!r.some((t) => t.includes('عايز كام')) && pack(r).length === 8 && stats.alone.sort((a, b) => a - b).join() === [8, long].sort((a, b) => a - b).join(), `no question: one pack per section, the section with one sticker alone (${pack(r).length})`);
+check(titles.every((t) => names().some((n) => t === `Meedo GelGel Sound Sticker • ${n}`)) && new Set(titles).size === titles.length, `each pack has the name of its section: ${titles.join(' | ')}`);
+check(pack(r).every((t) => { const ids = t.match(/IDs ([\d,]+)/)[1].split(',').map(Number); return new Set(ids.map((i) => st[i - 1].pack)).size === 1; }), 'no pack mixes two sections');
+expect('every sticker with sound', HEARD, [...stats.inPacks, ...stats.alone]); check(r.at(-1).startsWith('📊') && r.some((t) => t.includes('ابعتهولي هنا')), 'the text under the packs, then the choices');
+const sound = pack(r).length;
+const up = net.uploads; reset(); await step('another user asks for the same', X, tap('pk:all:0'), 2500);
+expect('same for Sara', HEARD, [...stats.inPacks, ...stats.alone]); check(net.uploads - up === 4, `no pack is uploaded again (${net.uploads - up}, the two single ones only)`);
+reset(); r = await step('one by one from there', X, vote('🔊 ابعتهم', X), 3000); expect('one by one', HEARD, stats.alone);
+reset(); r = await step('admin: all sections', U, tap('pk:all:0'), 3000); check(pack(r).length === 9 && pack(r).at(-1).includes('"🔇 من غير صوت') && r.filter((t) => t.startsWith('👆 ')).length >= 10, `admin: a pack per section + one for the old silent ones, names under each (${pack(r).length})`); expect('admin', st.map((_, i) => i + 1), [...stats.inPacks, ...stats.alone]);
+// tap a sticker inside the pack: it reaches the bot without its sound
+const last = `_packs/${stats.packs - 10 - 0}`; const files = readdirSync(last).filter((f) => f.endsWith('.webp')); check(files.length > 0, `a pack of ${files.length}`);
+reset(); r = await step('taps a sticker of the pack, arrives silent', W, silentSticker(readFileSync(`${last}/${files[0]}`)), 900);
+check(stats.alone.length === 1 && r.some((t) => t.includes('بصوته')), 'answered with the same sticker and its sound');
+reset(); for (const f of files) await step(`tap ${f.slice(0, 6)}`, W, silentSticker(readFileSync(`${last}/${f}`)), 500);
+const ids = files.map((f) => numOf(readFileSync(`${last}/${f}`))); expect('every sticker of the pack is recognised', ids, stats.alone);
+r = await step('some other silent sticker', W, silentSticker(readFileSync(`${process.env.S}/assets/still.webp`), { animated: false }), 900); check(r.some((t) => t.includes('من غير صوت، فمش هيتضاف')), 'a strange silent sticker is refused as before');
+r = await step('cannot be downloaded', W, { stickerMessage: { fileSha256: Buffer.alloc(32, 9), mimetype: 'image/webp' } }, 900); check(r.some((t) => t.includes('من غير صوت، فمش هيتضاف')), 'download fails: refused as before');
+const n = stats.packs; for (const [t, m] of [['admin only', 'adm:packtest'], ['admin only answer', 'adm:pt:basic:ok'], ['panel source as a user', 'pk:panel:0'], ['bad ids', 'pn:99:5:5'], ['bad po', 'po:abc:x:y'], ['old button', 'adm:pf:2']]) await step(t, W, tap(m));
+check(stats.packs === n && gallery().settings.packTest === undefined, 'a user cannot start or answer the admin test');
+finish();

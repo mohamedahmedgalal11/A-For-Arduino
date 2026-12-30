@@ -1,0 +1,1 @@
+Read `HANDOFF.md` first: it explains the WhatsApp sound-sticker bot (`whatsapp-sound-sticker-bot/`), how the owner wants to work, the update command, the tests in `sound-sticker-dev-tests/` and the privacy rules.
